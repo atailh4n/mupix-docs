@@ -1,0 +1,367 @@
+---
+title: "MUPIXFS"
+summary: "The custom filesystem format MUPIX uses to store user programs — how the image is structured on disk, how the kernel reads it at boot, and how to add files to it."
+updatedAt: "2026-05-05"
+navLabel: "MUPIXFS"
+navIcon: "folder"
+---
+
+MUPIX needs a way to store user programs — `init` and `shell` — so the kernel can load
+them at boot. On a real OS this would be a full filesystem like ext4 on a disk. MUPIX
+uses something much simpler: a custom read-only flat archive format called **MUPIXFS**,
+loaded into memory by GRUB as an initial ramdisk.
+
+This document explains what MUPIXFS is, how the image is laid out in memory, how the
+kernel reads it, and how the host tool `mkmupixfs` builds one.
+
+## What is an Initial Ramdisk?
+
+When GRUB boots the kernel it can also load one or more additional binary blobs into
+memory — called **modules** in Multiboot terminology. The kernel finds these via the
+Multiboot info struct:
+
+```c
+if (mb_info->flags & (1 << 3) && mb_info->mods_count > 0) {
+    multiboot_module_t *mod = (multiboot_module_t *)mb_info->mods_addr;
+    mupixfs_init((void *)mod->mod_start);
+}
+```
+
+GRUB loads `mupixfs.img` as the first module. `mod->mod_start` is its physical address
+in RAM. The kernel passes that address to `mupixfs_init()` and from that point the
+filesystem is live — no disk I/O, no drivers, just a pointer into memory.
+
+<Feedback
+  icon
+  variant="info"
+  title="Why not use a real filesystem?"
+  description="A real filesystem like FAT or ext2 requires a storage driver, partition parsing, and a block layer — hundreds of lines of code before you can read a single file. MUPIXFS is intentionally primitive: a flat array of file entries followed by the raw file data. The entire implementation fits in two small files and is readable in minutes."
+/>
+
+## The Image Format
+
+A MUPIXFS image has three sections laid out contiguously in memory:
+
+```
+Offset 0
+┌─────────────────────────────────┐
+│  Header  (12 bytes)             │
+│  magic[4]   = "MFF1"            │
+│  num_files  = N                 │
+│  image_size = total bytes       │
+├─────────────────────────────────┤
+│  Entry table  (N × 72 bytes)    │
+│  [0] name[64], offset, size     │
+│  [1] name[64], offset, size     │
+│  ...                            │
+├─────────────────────────────────┤
+│  File data                      │
+│  (raw bytes of each file,       │
+│   laid out in entry order)      │
+└─────────────────────────────────┘
+```
+
+**Header** — 12 bytes, defined in `kernel/include/kernel/fs.h`:
+
+```c
+struct mupixfs_header {
+    char     magic[4];      // "MFF1" — MUPIX File Format 1
+    uint32_t num_files;     // how many entries follow
+    uint32_t image_size;    // total size of the image in bytes
+} __attribute__((packed));
+```
+
+The `__attribute__((packed))` tells GCC not to insert padding bytes between fields. This
+matters because this struct is mapped directly over raw memory — if GCC added padding,
+the field offsets would not match what is actually in the image.
+
+**Entry table** — one record per file, each 72 bytes:
+
+```c
+struct mupixfs_entry {
+    char     name[64];   // null-terminated filename, max 63 chars + null
+    uint32_t offset;     // byte offset from image start to this file's data
+    uint32_t size;       // size of the file data in bytes
+} __attribute__((packed));
+```
+
+**File data** — the raw bytes of each file, concatenated. The `offset` field in each
+entry points into this region.
+
+<Accordion title="Why 12 bytes for the header?">
+
+The header is exactly `4 + 4 + 4 = 12` bytes with `packed`. Without `packed`, the
+compiler might align `num_files` to a 4-byte boundary after the 4-byte `magic` array —
+which would already be aligned — so in this specific case padding would not actually be
+added. But earlier versions of MUPIX used a different header layout where padding was a
+real issue and caused the entry table to start at the wrong offset, corrupting all file
+reads. Using `packed` and `sizeof(struct mupixfs_header)` for the entry table offset
+makes it explicit and safe regardless of future struct changes.
+
+</Accordion>
+
+## How the Kernel Reads MUPIXFS
+
+`kernel/fs/mupixfs.c` keeps three static pointers set during `mupixfs_init()`:
+
+```c
+static void                *mupixfs_base = NULL;  // start of image in memory
+static struct mupixfs_header *header     = NULL;  // alias for base
+static struct mupixfs_entry  *entries    = NULL;  // alias for base + 12
+```
+
+### mupixfs_init
+
+```c
+void mupixfs_init(void *mmap_addr) {
+    mupixfs_base = mmap_addr;
+    header       = (struct mupixfs_header *)mmap_addr;
+
+    if (memcmp(header->magic, MUPIXFS_MAGIC, 4)) {
+        kprint("[ERR]: MUPIXFS magic mismatch.", RED, 1);
+        return;
+    }
+
+    entries = (struct mupixfs_entry *)
+              ((uint8_t *)mmap_addr + sizeof(struct mupixfs_header));
+
+    kprint("[OK] fs init", GREEN, 1);
+}
+```
+
+The magic check (`memcmp` against `"MFF1"`) is the only validation. If it fails the
+kernel prints an error but does not panic — it continues booting without a filesystem.
+This means `kmain()` will later fail to load `init`, but the kernel itself is still
+intact and the failure point is clear from the log.
+
+`entries` is set to `base + 12` — the byte immediately after the header. This is the
+start of the entry table. From here, `entries[0]`, `entries[1]`, etc. are valid array
+accesses as long as `i < header->num_files`.
+
+### mupixfs_load_file
+
+```c
+void *mupixfs_load_file(const char *name, size_t *size) {
+    if (!header) return NULL;
+
+    uint8_t *base = (uint8_t *)mupixfs_base;
+
+    for (uint32_t i = 0; i < header->num_files; i++) {
+        if (strcmp(entries[i].name, name) == 0) {
+
+            // Bounds check: file data must be within the image
+            if (entries[i].offset + entries[i].size > header->image_size) {
+                kprint("MUPIXFS: File boundary overflow", RED, 1);
+                return NULL;
+            }
+
+            if (size) *size = entries[i].size;
+            return (void *)(base + entries[i].offset);
+        }
+    }
+    return NULL;
+}
+```
+
+The search is a linear scan — O(N) — which is fine for two files. The bounds check
+(`offset + size > image_size`) prevents a corrupted entry from causing the ELF loader
+to read past the end of the image into arbitrary memory. Without it, a bad entry could
+make the kernel execute garbage as code.
+
+The function returns a **pointer directly into the image** — no copy is made. This is
+fast but means the caller must not write to the returned pointer. In MUPIX's current
+model this is safe because the image is in physical memory that is never reused.
+
+## How mkmupixfs Builds an Image
+
+`tools/mkmupixfs.c` is a host-side tool (runs on your Linux machine, not inside the
+kernel) that creates a MUPIXFS image from a list of files.
+
+Usage:
+
+```bash
+./tools/mkmupixfs mupixfs.img user/init/init user/shell/shell
+```
+
+The Makefile runs this automatically as part of the build:
+
+```makefile
+mupixfs.img: tools/mkmupixfs user/init/init user/shell/shell
+	./tools/mkmupixfs $@ user/init/init user/shell/shell
+```
+
+### What mkmupixfs Does
+
+The tool writes the image in three passes:
+
+**Pass 1 — Write a placeholder header and empty entry table**
+
+```c
+struct mupixfs_header header;
+memcpy(header.magic, MUPIXFS_MAGIC, 4);
+header.num_files  = num_files;
+header.image_size = 0;             // filled in later
+fwrite(&header, sizeof(header), 1, out);
+
+long entries_pos = ftell(out);     // remember where entries are
+fwrite(entries, sizeof(struct mupixfs_entry), num_files, out);  // zeroed
+```
+
+The entry table and `image_size` are written as zeros now and patched in later. This is a
+standard two-pass technique for formats where you need to know the final size before you
+can fill in the header.
+
+**Pass 2 — Write file data and fill in entry metadata**
+
+```c
+uint32_t current_offset = ftell(out);  // byte offset right after entry table
+
+for (int i = 0; i < num_files; i++) {
+    // Strip leading path from filename: "user/init/init" → "init"
+    char *base_name = strrchr(input_filename, '/');
+    base_name = base_name ? base_name + 1 : input_filename;
+
+    strncpy(entries[i].name, base_name, MAX_FILENAME - 1);
+    entries[i].offset = current_offset;
+    entries[i].size   = st.st_size;
+
+    // Write raw file bytes
+    fwrite(buffer, st.st_size, 1, out);
+    current_offset += st.st_size;
+}
+```
+
+The `strrchr` call strips the directory path so the name stored in the entry is just
+`"init"` or `"shell"` — not `"user/init/init"`. This is what `mupixfs_load_file()`
+searches by.
+
+**Pass 3 — Patch the header and entry table**
+
+```c
+header.image_size = current_offset;
+fseek(out, 0, SEEK_SET);
+fwrite(&header, sizeof(header), 1, out);   // overwrite with real image_size
+
+fseek(out, entries_pos, SEEK_SET);
+fwrite(entries, sizeof(struct mupixfs_entry), num_files, out);  // overwrite with real offsets
+```
+
+The tool seeks back to the beginning and rewrites both the header (with the real
+`image_size`) and the entry table (with the real offsets). The final image is consistent.
+
+## Worked Example
+
+For a build with `init` (4096 bytes) and `shell` (8192 bytes):
+
+```
+Offset    Content
+────────────────────────────────────────────────
+0         "MFF1"                      (magic)
+4         2                           (num_files)
+8         12 + 144 + 4096 + 8192      (image_size = 12368)
+────────────────────────────────────────────────
+12        "init\0..." (64 bytes)      (entry 0 name)
+76        156                         (entry 0 offset  = 12 + 144)
+80        4096                        (entry 0 size)
+────────────────────────────────────────────────
+84        "shell\0..." (64 bytes)     (entry 1 name)
+148       4252                        (entry 1 offset = 156 + 4096)
+152       8192                        (entry 1 size)
+────────────────────────────────────────────────
+156       [raw ELF bytes of init]     (4096 bytes)
+4252      [raw ELF bytes of shell]    (8192 bytes)
+```
+
+Entry table size: `2 × 72 = 144 bytes`. Data starts at offset `12 + 144 = 156`.
+
+## Adding a New Program to MUPIXFS
+
+To add a new user program:
+
+<Accordion title="Step-by-step guide">
+
+**1.** Create your program in `user/yourprog/yourprog.c`. Use the same `USER_CFLAGS` and
+`USER_LDFLAGS` as `init` and `shell` — these flags produce freestanding 32-bit ELF
+binaries that the kernel's ELF loader can handle.
+
+**2.** Add build rules to the Makefile, following the pattern for `shell`:
+
+```makefile
+user/yourprog/yourprog: user/yourprog/yourprog.o $(LIBC_USER_OBJS)
+	$(LD) $(USER_LDFLAGS) -o $@ $(LIBC_USER_OBJS) user/yourprog/yourprog.o
+
+user/yourprog/yourprog.o: user/yourprog/yourprog.c
+	$(CC) $(USER_CFLAGS) -c $< -o $@
+```
+
+**3.** Add your program to the `mupixfs.img` target:
+
+```makefile
+mupixfs.img: tools/mkmupixfs user/init/init user/shell/shell user/yourprog/yourprog
+	./tools/mkmupixfs $@ user/init/init user/shell/shell user/yourprog/yourprog
+```
+
+**4.** In your shell or init code, load it with `execve("yourprog", ...)`. MUPIXFS looks
+up files by the base filename, so `"yourprog"` is the correct name regardless of the
+path used during build.
+
+<Feedback
+  icon
+  variant="warning"
+  title="MAX_FILENAME is 64 bytes including the null terminator"
+  description="Filenames longer than 63 characters will be silently truncated by strncpy in mkmupixfs. The kernel's strcmp in mupixfs_load_file will then never find the file. Keep filenames short."
+/>
+
+</Accordion>
+
+## Limitations
+
+<Table
+  data={{
+    headers: [{ content: "Limitation" }, { content: "Details" }],
+    rows: [
+      [
+        "Read-only",
+        "There is no write API. Files cannot be created or modified at runtime.",
+      ],
+      [
+        "No directories",
+        "All files live in a flat namespace. 'init' and 'shell' — no subdirectories.",
+      ],
+      [
+        "Linear search",
+        "mupixfs_load_file scans entries one by one. Fine for 2 files, slow for hundreds.",
+      ],
+      [
+        "No permissions",
+        "Every file is readable by anyone. No ownership or access control.",
+      ],
+      [
+        "No file removal",
+        "mkmupixfs always builds a fresh image from scratch. There is no incremental update.",
+      ],
+      [
+        "32-bit offsets",
+        "Maximum image size is 4 GB — not a real constraint for an educational kernel.",
+      ],
+    ],
+  }}
+/>
+
+## What Comes Next
+
+<Table
+  data={{
+    headers: [{ content: "Page" }, { content: "What it covers" }],
+    rows: [
+      [
+        "shell",
+        "How init and shell use mupixfs_load_file and execve to start user programs",
+      ],
+      [
+        "syscalls",
+        "How execve reaches the kernel and how the ELF loader uses the pointer returned by mupixfs_load_file",
+      ],
+    ],
+  }}
+/>

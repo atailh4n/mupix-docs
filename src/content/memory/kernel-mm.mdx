@@ -1,0 +1,468 @@
+---
+title: "Kernel Memory Management"
+summary: "How MUPIX tracks free physical RAM, allocates kernel heap memory, and ties everything together — from the PMM frame allocator through the kmalloc slab heap."
+updatedAt: "2026-05-05"
+navLabel: "Memory Management"
+navIcon: "database"
+---
+
+After paging is enabled, the kernel has a working address space — but it still has no
+way to ask "give me some memory." That is the job of the memory management subsystem.
+MUPIX splits this into two layers that build on each other:
+
+- **PMM (Physical Memory Manager)** — tracks which 4 KB frames of physical RAM are free.
+- **kmalloc heap** — sits on top of the PMM and provides variable-size allocations to
+  the rest of the kernel.
+
+Understanding both layers means understanding every `kmalloc()` call in the kernel — where
+the memory actually comes from, how it is tracked, and what happens when it runs out.
+
+## The Problem: What Does "Free Memory" Mean?
+
+When the kernel boots it does not automatically know which parts of physical RAM it can
+use. Some regions are reserved by the BIOS, some are used by ISA DMA, some contain the
+kernel itself, and some contain the page tables just built by `paging_init`. Using any of
+those regions for heap allocations would corrupt the system silently.
+
+The Multiboot memory map gives the kernel a list of physical memory regions and their
+types. The PMM's job is to parse that list, remove everything already in use, and produce
+a clean set of free regions the heap can draw from.
+
+```
+Physical RAM
+┌────────────────────────────────┐ 0x00000000
+│  BIOS / legacy PC area         │ ← never touched
+├────────────────────────────────┤ 0x00100000 (1 MB)
+│  Kernel image                  │
+│  MUPIXFS initrd                │ ← excluded by pmm_exclude_region(0, placement_end)
+│  Multiboot structs             │
+│  Page Directory + Page Tables  │
+├────────────────────────────────┤ ← placement_end
+│  PMM pool (64 reserved frames) │ ← carved from top of highest region
+├────────────────────────────────┤
+│  Free physical RAM             │ ← pmm_get_regions() returns this
+│  (handed to kmalloc heap)      │
+└────────────────────────────────┘ top of RAM
+```
+
+## The PMM: Physical Memory Manager
+
+The PMM lives in `kernel/mm/pmm.c`. It works with two data structures defined in
+`kernel/include/kernel/pmm.h`:
+
+```c
+// A contiguous range of usable physical memory
+typedef struct pmm_region {
+    uint32_t start;
+    uint32_t end;
+} pmm_region_t;
+
+#define PMM_FRAME_SIZE  4096   // One page = 4 KB
+#define PMM_POOL_SIZE   64     // Pre-reserved frames
+#define MAX_REGIONS     32     // Maximum number of separate usable regions
+```
+
+Internally, the PMM keeps:
+
+```c
+static pmm_region_t regions[MAX_REGIONS];  // Usable physical ranges
+static int          region_count = 0;
+
+static uint32_t pool[PMM_POOL_SIZE];       // Pre-reserved frame addresses
+static int      pool_index = 0;
+```
+
+`regions[]` is a flat array of start/end pairs. `pool[]` is a small pre-reserved set of
+64 frames carved out before anything else runs — explained below.
+
+### pmm_init: Three Phases
+
+`pmm_init()` runs three phases in strict order. Swapping any two will produce silent
+corruption or a panic.
+
+**Phase 1 — Collect usable regions above 1 MB**
+
+The Multiboot memory map is walked entry by entry. Only type-1 entries (usable RAM) at or
+above the 1 MB mark are kept — everything below is legacy PC territory (BIOS, VGA
+buffers, ISA holes) and is never safe to allocate:
+
+```c
+while ((uint32_t)mmap < mmap_end && region_count < MAX_REGIONS) {
+    if (mmap->type == 1 && mmap->addr >= 0x100000) {
+        uint64_t start = (mmap->addr + 0xFFF) & ~0xFFF;      // round start UP
+        uint64_t end   = (mmap->addr + mmap->len) & ~0xFFF;  // round end DOWN
+
+        regions[region_count].start = (uint32_t)start;
+        regions[region_count].end   = (uint32_t)end;
+        region_count++;
+    }
+    mmap = (mmap_entry_t *)((uint32_t)mmap + mmap->size + sizeof(mmap->size));
+}
+```
+
+Start addresses are rounded **up** and end addresses rounded **down** to 4 KB boundaries.
+This ensures every region is page-aligned — any frame handed out will be a clean 4 KB
+block with no partial-page waste at the edges.
+
+**Phase 2 — Exclude reserved areas**
+
+The raw regions include memory the kernel has already claimed. `pmm_exclude_region()`
+punches holes in the region list:
+
+```c
+pmm_exclude_region(0, placement_end);                            // kernel + page tables
+pmm_exclude_region(mbi->mmap_addr, mbi->mmap_addr +             // Multiboot memory map
+                   mbi->mmap_length);
+```
+
+`placement_end` was recorded at the end of `paging_init()` — it is the first byte past
+the kernel image, the MUPIXFS initrd, and the page tables. One call to
+`pmm_exclude_region(0, placement_end)` removes all of that in one shot.
+
+`pmm_exclude_region()` handles five overlap cases:
+
+<Table
+  data={{
+    headers: [{ content: "Case" }, { content: "What happens to the region" }],
+    rows: [
+      ["No overlap with excluded range", "Region is untouched"],
+      ["Excluded range fully covers region", "Region is removed from the list"],
+      [
+        "Excluded range clips the left side",
+        "Region start advances past the excluded end",
+      ],
+      [
+        "Excluded range clips the right side",
+        "Region end pulls back to the excluded start",
+      ],
+      [
+        "Excluded range splits region in two",
+        "Region becomes two smaller regions",
+      ],
+    ],
+  }}
+/>
+
+**Phase 3 — Carve the 64-frame pool**
+
+Before handing the remaining regions to the heap, the PMM carves 64 frames from the
+**highest-address** usable region and stores their addresses in `pool[]`:
+
+```c
+pmm_region_t *hr = &regions[highest_idx];
+for (int i = 0; i < PMM_POOL_SIZE; i++) {
+    hr->end -= PMM_FRAME_SIZE;       // shrink region by one frame from the top
+    pool[pool_index++] = hr->end;    // record that frame's physical address
+}
+```
+
+<Accordion title="Why a pre-reserved pool?">
+
+The heap (`kmalloc`) is initialised from the PMM regions. But `kmalloc` itself calls
+`pmm_alloc()` when `map_page()` needs to allocate a new page table — for example, when
+a user task is created and its stack pages are mapped. If both the heap initialisation
+and the page table allocator compete for the same region list simultaneously, an
+initialisation-order bug can cause both to claim the same frame.
+
+The 64-frame pool breaks this deadlock. `pmm_alloc()` checks the pool first, so early
+allocations (page tables during task creation) always succeed independently of whatever
+state the heap is in:
+
+```c
+uint32_t pmm_alloc(void) {
+    if (pool_index > 0)
+        return pool[--pool_index];   // pool has frames — use one, no questions asked
+
+    for (int i = 0; i < region_count; i++) {
+        if (regions[i].start + PMM_FRAME_SIZE <= regions[i].end) {
+            uint32_t frame = regions[i].start;
+            regions[i].start += PMM_FRAME_SIZE;
+            return frame;
+        }
+    }
+    panic("PMM: Physical memory exhausted");
+}
+```
+
+High memory is chosen for the pool because it is less likely to be needed for ISA DMA
+(which requires frames below 16 MB) or for the first identity-mapped page tables.
+
+</Accordion>
+
+### Bump Allocation
+
+The fallback path in `pmm_alloc()` is a **bump allocator**: it advances
+`regions[i].start` forward by one frame (4 KB) and returns the old start. No free list,
+no bitmap, no trees.
+
+This means `pmm_free()` is a no-op:
+
+```c
+void pmm_free(uint32_t frame) {
+    (void)frame;   // bump allocator cannot reclaim frames
+}
+```
+
+<Feedback
+  icon
+  variant="warning"
+  title="Frames are never returned to the PMM"
+  description="Once a frame is bump-allocated it is gone permanently. For MUPIX this is acceptable — the kernel makes a bounded number of allocations at boot and task-creation time. A production OS would use a bitmap (one bit per frame) or a stack of free frame addresses to recycle physical pages after a process exits."
+/>
+
+## The Compatibility Wrapper
+
+`kernel/mm/malloc.c` is a thin wrapper that existed before the PMM and heap were split
+into separate files. It provides `memory_init()` and legacy names like `frame_alloc()` so
+older call sites in `arch_init.c` do not need to change:
+
+```c
+void memory_init(void *mbi) {
+    pmm_init(mbi);                             // Phase 1–3 above
+    int count;
+    pmm_region_t *regions = pmm_get_regions(&count);
+    kmalloc_init(regions, count);              // Build heap from what's left
+}
+
+uint32_t frame_alloc(void) { return pmm_alloc(); }
+void frame_free(uint32_t frame) { pmm_free(frame); }
+```
+
+From `arch_init.c`'s perspective this is one call. Internally it runs PMM then heap in
+the only safe order.
+
+## The Heap: kmalloc
+
+`kernel/mm/kmalloc.c` implements a **first-fit linked-list allocator**. Every block of
+memory in the heap — whether free or allocated — carries a small header:
+
+```c
+typedef struct kmalloc_block {
+    size_t              size;    // usable bytes after this header
+    int                 is_free; // 1 = available, 0 = in use
+    struct kmalloc_block *next;  // next block in the list
+} kmalloc_block_t;
+```
+
+The heap is a singly-linked list of these blocks, laid out contiguously in physical
+memory:
+
+```
+┌─────────────┬──────────────────┬─────────────┬──────────────────┐
+│  Header     │   User data      │  Header     │   User data      │
+│  size=1024  │   (1024 bytes)   │  size=256   │   (256 bytes)    │
+│  is_free=0  │                  │  is_free=1  │                  │
+│  next=──────┼──────────────────┘             │   ...            │
+└─────────────┘        └───────────────────────┘
+```
+
+`kmalloc()` returns a pointer to the **user data area** — the bytes immediately after the
+header. `kfree()` walks back `sizeof(kmalloc_block_t)` bytes to find the header.
+
+### kmalloc_init: Building the Free List
+
+Each usable physical region from the PMM becomes one large free block:
+
+```c
+void kmalloc_init(pmm_region_t *regions, int region_count) {
+    kmalloc_block_t *last_block = NULL;
+
+    for (int i = 0; i < region_count; i++) {
+        // Skip regions too small to be useful (header + at least 1 KB)
+        if (regions[i].end - regions[i].start < sizeof(kmalloc_block_t) + 1024)
+            continue;
+
+        kmalloc_block_t *block = (kmalloc_block_t *)regions[i].start;
+        block->size    = (regions[i].end - regions[i].start) - sizeof(kmalloc_block_t);
+        block->is_free = 1;
+        block->next    = NULL;
+
+        if (last_block) last_block->next = block;
+        else            heap_start = block;
+        last_block = block;
+    }
+}
+```
+
+The header is written directly at the start of each physical region — no separate
+metadata array. The region's own memory holds the bookkeeping for that region.
+
+### kmalloc: First-Fit Allocation
+
+`kmalloc()` walks the list and returns the first block large enough for the request:
+
+```c
+void *kmalloc(size_t size) {
+    size = (size + 3) & ~3;   // align to 4 bytes
+
+    kmalloc_block_t *curr = heap_start;
+    while (curr) {
+        if (curr->is_free && curr->size >= size) {
+
+            // Split if the block is significantly larger than needed
+            if (curr->size > size + sizeof(kmalloc_block_t) + 8) {
+                kmalloc_block_t *new_block =
+                    (kmalloc_block_t *)((uint32_t)curr + sizeof(kmalloc_block_t) + size);
+                new_block->size    = curr->size - size - sizeof(kmalloc_block_t);
+                new_block->is_free = 1;
+                new_block->next    = curr->next;
+
+                curr->size = size;
+                curr->next = new_block;
+            }
+
+            curr->is_free = 0;
+            return (void *)((uint32_t)curr + sizeof(kmalloc_block_t));
+        }
+        curr = curr->next;
+    }
+    panic("KMALLOC: Heap exhausted");
+}
+```
+
+Two things worth understanding here:
+
+**4-byte alignment.** `(size + 3) & ~3` rounds the requested size up to the nearest
+multiple of 4. The x86 CPU can read unaligned data but it is slower, and some
+instructions fault on unaligned addresses. All kernel allocations are therefore
+4-byte aligned at minimum.
+
+**Block splitting.** If a 4 KB free block is found but only 64 bytes are needed, the
+allocator splits the block: the first 64 bytes become the allocated block, and the rest
+becomes a new smaller free block. The threshold `sizeof(kmalloc_block_t) + 8` prevents
+splitting a block into a fragment too small to ever be useful.
+
+### kfree: Deallocation and Coalescing
+
+`kfree()` marks the block free and then walks the entire list merging adjacent free
+blocks:
+
+```c
+void kfree(void *ptr) {
+    kmalloc_block_t *block =
+        (kmalloc_block_t *)((uint32_t)ptr - sizeof(kmalloc_block_t));
+    block->is_free = 1;
+
+    // One-pass coalescing
+    kmalloc_block_t *curr = heap_start;
+    while (curr && curr->next) {
+        if (curr->is_free && curr->next->is_free) {
+            // Are they physically adjacent?
+            if ((uint32_t)curr + sizeof(kmalloc_block_t) + curr->size
+                == (uint32_t)curr->next) {
+                curr->size += sizeof(kmalloc_block_t) + curr->next->size;
+                curr->next  = curr->next->next;
+                continue;    // check the new next without advancing
+            }
+        }
+        curr = curr->next;
+    }
+}
+```
+
+**Coalescing** is the process of merging adjacent free blocks back into a single larger
+block. Without it, repeated allocate-and-free cycles fragment the heap into many small
+blocks that individually cannot satisfy large requests — even though their total size
+would be enough.
+
+```
+Before kfree(B):
+[A: used 64B] [B: used 128B] [C: free 256B] [D: used 32B]
+
+After kfree(B), before coalescing:
+[A: used 64B] [B: free 128B] [C: free 256B] [D: used 32B]
+
+After coalescing B and C:
+[A: used 64B] [BC: free 384B] [D: used 32B]
+```
+
+The check `(uint32_t)curr + sizeof(header) + curr->size == (uint32_t)curr->next`
+verifies that the two blocks are **physically adjacent** — not just consecutive in the
+linked list. Non-adjacent free blocks cannot be merged.
+
+<Feedback
+  icon
+  variant="info"
+  title="One-pass vs. boundary-tag coalescing"
+  description="MUPIX uses one-pass coalescing: a single walk of the list after every free. A more advanced technique is boundary-tag (Knuth) coalescing, where each block also has a footer, allowing O(1) merging with both neighbors. For an educational kernel with a small heap, one-pass is simpler to understand and sufficient in practice."
+/>
+
+## How the Layers Fit Together
+
+Here is the full call chain from `arch_init` to a working heap:
+
+```
+arch_init()
+  └─ memory_init(mb_info)          [malloc.c]
+       ├─ pmm_init(mb_info)        [pmm.c]
+       │    ├─ Phase 1: parse MMAP, collect regions above 1 MB
+       │    ├─ Phase 2: exclude kernel + multiboot structures
+       │    └─ Phase 3: carve 64-frame pool from highest region
+       │
+       └─ kmalloc_init(regions, count)  [kmalloc.c]
+            └─ one large free block per region → heap_start linked list
+
+Later, anywhere in kernel:
+  kmalloc(size)  →  first-fit search → split if needed → return pointer
+  kfree(ptr)     →  mark free → coalesce adjacent blocks
+```
+
+And when `map_page()` needs a new page table:
+
+```
+map_page(vaddr, paddr, flags)
+  └─ frame_alloc()             [malloc.c wrapper]
+       └─ pmm_alloc()          [pmm.c]
+            └─ pool[--pool_index]  (pool used first, bypasses heap entirely)
+```
+
+## What Is Not Implemented Yet
+
+<Table
+  data={{
+    headers: [{ content: "Feature" }, { content: "Status" }],
+    rows: [
+      [
+        "pmm_free() reclaiming frames",
+        "No-op — bump allocator cannot return frames",
+      ],
+      [
+        "Physical memory usage statistics",
+        "Not tracked — no way to query free RAM",
+      ],
+      [
+        "Large allocation support (> single region)",
+        "Not supported — allocations cannot span regions",
+      ],
+      [
+        "kmalloc alignment guarantees > 4 bytes",
+        "Not supported — needed for DMA buffers",
+      ],
+      [
+        "Heap integrity checking / canaries",
+        "Not present — heap corruption is silent",
+      ],
+    ],
+  }}
+/>
+
+## What Comes Next
+
+With a working heap, the kernel can allocate the data structures it needs to manage
+processes. The next two documents cover exactly that:
+
+<Table
+  data={{
+    headers: [{ content: "Page" }, { content: "What it covers" }],
+    rows: [
+      [
+        "multitasking",
+        "How task_t and sched_task_t are allocated, how context switching works, how the scheduler uses kmalloc",
+      ],
+      [
+        "syscalls",
+        "How user programs request kernel services, including fork and execve which both call kmalloc internally",
+      ],
+    ],
+  }}
+/>

@@ -1,0 +1,220 @@
+---
+title: "Get Started"
+summary: "Set up your cross-compiler, build MUPIX, and run it in QEMU."
+updatedAt: "2026-05-04"
+navLabel: "Get Started"
+navIcon: "rocket"
+---
+
+This guide takes you from a fresh machine to a running MUPIX instance in QEMU. There are
+three steps: get the code, set up the tools, and run.
+
+<Feedback
+  icon
+  variant="info"
+  title="Linux or WSL required"
+  description="The MUPIX build system assumes a Linux environment. On Windows, use WSL2 (Ubuntu 22.04 or later). On macOS, a Linux VM or Docker container works best — the cross-compiler setup below is written for Debian/Ubuntu."
+/>
+
+## Step 1 — Clone the Repository
+
+Open a terminal and run:
+
+```bash
+git clone https://github.com/atailh4n/mupix.git
+cd mupix
+```
+
+Everything from here on is run from inside the `mupix/` directory.
+
+## Step 2 — Install the Cross-Compiler
+
+MUPIX targets i386 — a 32-bit x86 CPU. Your host machine is almost certainly 64-bit, so
+you need a **cross-compiler**: a version of GCC that runs on your machine but produces
+32-bit x86 code.
+
+<Feedback
+  icon
+  variant="warning"
+  title="Do not skip this step"
+  description="Using your system's default gcc will produce 64-bit binaries that will not boot. The kernel must be compiled with an i386 cross-compiler or with the right flags. Follow the guide below exactly."
+/>
+
+<Accordion title="Why do we need a cross-compiler?">
+
+When you install GCC normally, it is configured to produce code for the machine it is
+running on — most likely `x86_64` (64-bit). MUPIX is a 32-bit kernel. If you compile it
+with the wrong GCC, the resulting binary will use 64-bit instructions and calling
+conventions that the i386 CPU mode does not understand, and the machine will triple-fault
+immediately on boot.
+
+A cross-compiler is just GCC compiled with a different `--target` — it runs on your
+64-bit machine but emits correct 32-bit code. The OSDev Wiki has a thorough guide on
+building one: [wiki.osdev.org/GCC_Cross-Compiler](https://wiki.osdev.org/GCC_Cross-Compiler)
+
+</Accordion>
+
+<Accordion title="Option A — OSDev cross-compiler (recommended)">
+
+This is the standard approach used by most hobby OS developers. Follow the OSDev Wiki
+guide to build `i686-elf-gcc` and `i686-elf-ld`:
+
+[https://wiki.osdev.org/GCC_Cross-Compiler](https://wiki.osdev.org/GCC_Cross-Compiler)
+
+Once built, make sure the cross-compiler binaries are on your `PATH`:
+
+```bash
+export PATH="$HOME/opt/cross/bin:$PATH"
+```
+
+Then update `arch/i386/make.config` to point to your cross-compiler if needed.
+
+</Accordion>
+
+<Accordion title="Option B — System GCC with -m32 (quick start)">
+
+If you just want to get something running quickly without building a full cross-compiler,
+you can use your system GCC with 32-bit flags — provided you install the multilib package:
+
+```bash
+# Debian / Ubuntu / WSL
+sudo apt update
+sudo apt install gcc gcc-multilib nasm binutils qemu-system-x86
+
+# Arch Linux
+sudo pacman -S gcc nasm binutils qemu
+```
+
+The MUPIX Makefile already passes `-m32` and the right flags for this to work on most
+systems. This option is fine for experimentation but the OSDev cross-compiler is cleaner
+for serious development.
+
+</Accordion>
+
+## Step 3 — Install NASM and QEMU
+
+MUPIX uses NASM for its assembly files. QEMU is the emulator you will run the kernel in.
+
+```bash
+# Debian / Ubuntu / WSL
+sudo apt install nasm qemu-system-x86
+
+# Arch Linux
+sudo pacman -S nasm qemu-arch-extra
+
+# Fedora
+sudo dnf install nasm qemu-system-x86
+```
+
+Verify both are installed:
+
+```bash
+nasm --version    # should print NASM version 2.x or later
+qemu-system-i386 --version
+```
+
+## Step 4 — Build
+
+From the `mupix/` directory:
+
+```bash
+./build_i386.sh
+```
+
+Or equivalently:
+
+```bash
+make ARCH=i386
+```
+
+A successful build prints something like:
+
+```
+...
+MUPIX built successfully: kernel.bin
+```
+
+And produces two files in the project root:
+
+- `kernel.bin` — the kernel binary
+- `mupixfs.img` — the filesystem image containing `init` and `shell`
+
+<Feedback
+  icon
+  variant="danger"
+  title="Build failed?"
+  description="The most common cause is a missing or wrong compiler. Check that gcc, nasm, and ld are all installed and that gcc produces 32-bit output. Run `gcc -v` and look for 'Target: i686' or confirm you have gcc-multilib installed."
+/>
+
+## Step 5 — Run in QEMU
+
+```bash
+qemu-system-i386 \
+  -kernel kernel.bin \
+  -initrd mupixfs.img \
+  -serial stdio \
+  -display curses
+```
+
+What each flag does:
+
+<Table
+  data={{
+    headers: [{ content: "Flag" }, { content: "Purpose" }],
+    rows: [
+      [
+        "-kernel kernel.bin",
+        "Load the kernel binary directly (QEMU handles Multiboot for you)",
+      ],
+      [
+        "-initrd mupixfs.img",
+        "Mount the filesystem image — this is where init and shell live",
+      ],
+      [
+        "-serial stdio",
+        "Forward the kernel's serial port to your terminal — useful for debug output",
+      ],
+      [
+        "-display curses",
+        "Render the VGA console as text in your terminal. Use -display gtk for a window.",
+      ],
+    ],
+  }}
+/>
+
+If everything worked you will see the MUPIX boot messages followed by a shell prompt.
+
+<Feedback
+  icon
+  variant="success"
+  title="MUPIX is running"
+  description="You should see kernel initialization messages and then a shell prompt. Type 'help' to see available commands."
+/>
+
+## Clean and Rebuild
+
+```bash
+make clean
+make ARCH=i386
+```
+
+`make clean` removes all compiled objects, `kernel.bin`, `mupixfs.img`, and the
+`mkmupixfs` host tool. Everything gets rebuilt from source on the next `make`.
+
+## What to Read Next
+
+Now that MUPIX is running, the best order to explore the code is:
+
+<Table
+  data={{
+    headers: [{ content: "Page" }, { content: "What it covers" }],
+    rows: [
+      ["arch-i386", "The boot sequence — from GRUB handoff to kernel main"],
+      ["paging", "How virtual memory is set up on x86"],
+      ["kernel-mm", "Physical memory manager, heap allocator, and VMM"],
+      ["multitasking", "How the scheduler and context switching work"],
+      ["syscalls", "How user programs communicate with the kernel"],
+      ["mupixfs", "The filesystem format and how programs are loaded"],
+    ],
+  }}
+/>

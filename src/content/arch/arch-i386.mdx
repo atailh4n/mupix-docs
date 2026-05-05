@@ -1,0 +1,611 @@
+---
+title: "i386 Architecture: Boot to Kernel Main"
+summary: "The complete boot sequence on x86 — from the Multiboot header and protected-mode entry, through GDT, IDT, and interrupt handling, to the moment arch_init() hands control to kmain()."
+updatedAt: "2026-05-05"
+navLabel: "i386 Boot"
+navIcon: "cpu"
+---
+
+Before the kernel can allocate memory, schedule tasks, or run a shell, the CPU must be
+coaxed out of its power-on state into a controlled environment. On i386, this means
+setting up segmentation, interrupt handling, and a stack — all in assembly, all before a
+single line of C runs. This page walks the full path from the Multiboot header to
+kmain().
+
+# What Gets Built Here
+
+Six files carry the entire architecture-specific boot:
+
+<Table
+  data={{
+    headers: [{ content: "File" }, { content: "Role" }],
+    rows: [
+      [
+        "arch/i386/boot/boot.asm",
+        "Multiboot header, entry point, stack setup, GDT/TSS flush helpers",
+      ],
+      ["arch/i386/boot/vectors.asm", "256 interrupt gate stubs + vector table"],
+      [
+        "arch/i386/include/arch/gdt.h",
+        "GDT entry, GDT pointer, and TSS struct definitions",
+      ],
+      [
+        "arch/i386/include/arch/idt.h",
+        "IDT entry, IDT pointer, and register frame struct",
+      ],
+      ["arch/i386/kernel/gdt.c", "GDT / TSS / LDT initialization"],
+      [
+        "arch/i386/kernel/idt.c",
+        "IDT, PIC remap, PIT timer, interrupt dispatch",
+      ],
+      [
+        "arch/i386/kernel/arch_init.c",
+        "Orchestration: calls each init step in order",
+      ],
+    ],
+  }}
+/>
+
+By the end of arch_init(), the system has:
+
+- A valid GDT with kernel and user segments
+- A TSS for ring transitions
+- A remapped PIC and a ticking PIT at 100 Hz
+- 256 wired interrupt gates
+- Identity-mapped paging, a physical memory manager, a heap allocator, and the scheduler
+  (each covered in their own documents)
+
+# The Multiboot Contract
+
+GRUB does not just jump to raw code. It follows the
+Multiboot specification,
+which defines a header the kernel must embed in its first 8 KB. boot.asm places it at
+the very top of the binary:
+
+```nasm
+section .multiboot
+MULTIBOOT_PAGE_ALIGN equ 1 << 0
+MULTIBOOT_MEMORY_INFO equ 1 << 1
+MULTIBOOT_HEADER_FLAGS equ MULTIBOOT_PAGE_ALIGN | MULTIBOOT_MEMORY_INFO
+MULTIBOOT_MAGIC equ 0x1BADB002
+MULTIBOOT_CHECKSUM equ -(MULTIBOOT_MAGIC + MULTIBOOT_HEADER_FLAGS)
+
+    dd MULTIBOOT_MAGIC
+    dd MULTIBOOT_HEADER_FLAGS
+    dd MULTIBOOT_CHECKSUM
+```
+
+<Feedback
+  icon
+  variant="info"
+  title="What the flags request"
+  description="Bit 0 (PAGE_ALIGN) asks GRUB to align the kernel on a 4 KB boundary. Bit 1 (MEMORY_INFO) requests a memory map — without it, the kernel has no way to know which RAM regions are usable. The checksum is `-(magic + flags)`; GRUB adds all three fields and must get zero."
+/>
+
+The linker script arch/i386/linker.ld places this section first at the 1 MB mark:
+
+```
+OUTPUT*FORMAT(elf32-i386)
+ENTRY(start)
+SECTIONS {
+. = 1M;
+.text : ALIGN(4K) { *(.multiboot) \_(.text) }
+...
+}
+```
+
+GRUB loads the ELF, finds the Multiboot header, sets up a minimal protected-mode
+environment, and jumps to start.
+
+The Entry Point: `start`
+
+```nasm
+section .text
+global start
+
+start:
+cli
+mov esp, stack_space
+and esp, -16
+
+        push ebx         ; mb_info struct pointer
+        push eax         ; 0x2BADB002 magic
+
+        extern arch_init
+        call arch_init
+        jmp $
+```
+
+Step by step:
+
+`cli` — clear interrupts. The IDT is not set up yet; an interrupt arriving now
+would triple-fault the CPU.
+
+`mov esp, stack_space` — load the kernel stack. `stack_space` is an 8 KB buffer in
+the `.bss` section. The CPU needs a valid stack before any call or push.
+
+`and esp, -16` — align the stack to 16 bytes. The System V ABI requires this; some
+compiler-generated SSE instructions will fault on an unaligned stack.
+
+Push `ebx` then `eax` — GRUB places the Multiboot magic in eax and a pointer to
+the Multiboot info struct in `ebx`. Pushing them in reverse order makes e`ax the
+first argument and `ebx`the second, matching the C declaration`arch_init(unsigned int magic, multiboot_info_t \*mb_info)`.
+
+call arch_init — enters C land. From here, C code controls the boot sequence.
+
+`jmp $` — infinite loop. arch_init() should never return; if it does, the CPU
+halts here rather than executing random memory.
+
+<Feedback
+  icon
+  variant="danger"
+  title="Stack alignment matters"
+  description="The `and esp, -16` is not cosmetic. Without it, functions that use SSE `movaps` instructions will GP-fault. GCC can emit `movaps` even in kernel code compiled with `-mno-sse` if it decides to use aligned stack slots for local variables. Many hours have been lost debugging crashes that only appeared with specific compiler versions."
+/>
+
+# The Global Descriptor Table
+
+Protected mode requires segment descriptors. The GDT (Global Descriptor Table) defines which memory regions are
+code, data, or system structures, and at which privilege level.
+
+The Layout
+`gdt.c` creates a GDT with seven entries:
+
+<Table
+  data={{
+    headers: [
+      { content: "Index" },
+      { content: "Selector" },
+      { content: "Type" },
+      { content: "DPL" },
+      { content: "Purpose" },
+    ],
+    rows: [
+      ["0", "0x00", "Null", "—", "Required by x86; must be first"],
+      ["1", "0x08", "Code", "0 (Ring 0)", "Kernel code segment"],
+      ["2", "0x10", "Data", "0 (Ring 0)", "Kernel data segment"],
+      ["3", "0x1B", "Code", "3 (Ring 3)", "User code segment"],
+      ["4", "0x23", "Data", "3 (Ring 3)", "User data segment"],
+      ["5", "0x2B", "TSS", "3", "Task State Segment"],
+      ["6", "0x33", "LDT", "0", "Local Descriptor Table descriptor"],
+    ],
+  }}
+/>
+The selector values are the byte offsets into the GDT, with bits 0–1 carrying
+the Requested Privilege Level. For ring-3 segments, the RPL must be 3, which is
+why user code is 0x18 | 3 = 0x1B rather than 0x18.
+
+# Building an Entry
+
+```c
+void gdt_set_gate(int32_t num, uint32_t base, uint32_t limit,
+uint8_t access, uint8_t gran)
+{
+gdt[num].base_low = (base & 0xFFFF);
+gdt[num].base_middle = (base >> 16) & 0xFF;
+gdt[num].base_high = (base >> 24) & 0xFF;
+
+    gdt[num].limit_low   = (limit & 0xFFFF);
+    gdt[num].granularity = (limit >> 16) & 0x0F;
+    gdt[num].granularity |= gran & 0xF0;
+    gdt[num].access       = access;
+
+}
+```
+
+The access byte encodes type, privilege, and present bit. The granularity byte encodes the
+upper nibble of the limit plus flags for 4 KB granularity and 32-bit operation. For
+kernel code (0x9A): present=1, DPL=0, executable=1, readable=1. For kernel data
+(0x92): present=1, DPL=0, writable=1.
+
+# Flushing the GDT
+
+Setting up the structs in memory is not enough; the CPU must be told to load them:
+
+```nasm
+global gdt_flush
+gdt_flush:
+mov eax, [esp+4]
+lgdt [eax] ; Load GDT register
+mov ax, 0x10 ; Kernel data segment selector
+mov ds, ax
+mov es, ax
+mov fs, ax
+mov gs, ax
+mov ss, ax
+jmp 0x08:.flush ; Far jump to reload CS
+.flush:
+ret
+```
+
+The far jump through selector 0x08 forces the CPU to reload CS from the new GDT.
+Without it, CS would still contain whatever segment GRUB set up.
+
+# The Task State Segment
+
+The TSS (Task State Segment) is required for ring transitions. When the CPU takes an interrupt from user mode
+(ring 3) to kernel mode (ring 0), it must switch to a known-safe kernel stack. The TSS
+holds that stack pointer in ss0 and esp0.
+
+```c
+void write_tss(int32_t num, uint16_t ss0, uint32_t esp0)
+{
+uint32_t base = (uint32_t)&tss;
+uint32_t limit = base + sizeof(tss);
+
+    gdt_set_gate(num, base, limit, 0xE9, 0x00);  // 0xE9 = available 32-bit TSS
+
+    memset(&tss, 0, sizeof(tss));
+    tss.ss0  = ss0;     // 0x10 — kernel data segment
+    tss.esp0 = esp0;    // Initially 0; set per-task later by tss_set_stack()
+    tss.cs   = 0x0B;    // Ring 3 code with RPL 3
+    tss.ss = tss.ds = tss.es = tss.fs = tss.gs = 0x13;  // Ring 3 data
+
+}
+```
+
+The TSS is loaded with `ltr`:
+
+```nasm
+global tss_flush
+tss_flush:
+mov ax, 0x2B ; TSS selector (Index 5, RPL 3)
+ltr ax
+ret
+```
+
+<Feedback
+  icon
+  variant="warning"
+  title="TSS stack is per-task"
+  description="`tss.esp0` starts at 0. When the scheduler creates user tasks, it calls `tss_set_stack()` to point `esp0` at the top of each task's kernel stack. If a task runs with a stale `esp0`, a syscall or interrupt from that task will corrupt memory. The multitasking document covers this in detail."
+/>
+
+# The Local Descriptor Table
+
+MUPIX also sets up an LDT (Local Descriptor Table) with user code and data segments. The LDT descriptor is entry 6
+in the GDT, loaded with lldt 0x30. This is a cleaner separation than putting user
+segments in the GDT directly, though for MUPIX's simple model both approaches work.
+
+# The Interrupt Descriptor Table
+
+Where the GDT defines memory segments, the IDT (Interrupt Descriptor Table) tells the CPU which code to run for each
+interrupt vector — exceptions, IRQs, and the syscall gate.
+
+# PIC Remapping
+
+On a PC, the two 8259A PICs (Programmable Interrupt Controllers) are wired so that IRQ
+0–7 map to interrupt vectors 0x08–0x0F on the master PIC, and IRQ 8–15 map to 0x70–0x77
+on the slave PIC. Those vectors overlap with CPU exceptions (0x00–0x1F). The solution is
+to remap the PICs so IRQs start at 0x20 and 0x28:
+
+```c
+void pic_remap()
+{
+outb(0x20, 0x11); // ICW1: init master, expect ICW4
+outb(0xA0, 0x11); // ICW1: init slave
+outb(0x21, 0x20); // ICW2: master vector offset = 0x20
+outb(0xA1, 0x28); // ICW2: slave vector offset = 0x28
+outb(0x21, 0x04); // ICW3: master IRQ2 connected to slave
+outb(0xA1, 0x02); // ICW3: slave identity
+outb(0x21, 0x01); // ICW4: 8086 mode
+outb(0xA1, 0x01);
+outb(0x21, 0x00); // OCW1: unmask all IRQs on master
+outb(0xA1, 0x00); // OCW1: unmask all IRQs on slave
+}
+```
+
+After this, hardware `IRQ 0` fires vector `0x20`, `IRQ 1` fires `0x21`, and so on.
+
+# The PIT Timer
+
+The Programmable Interval Timer (Intel 8254) is configured to fire IRQ 0 at 100 Hz:
+
+```c
+void timer_init(uint32_t frequency)
+{
+uint32_t divisor = 1193180 / frequency;
+outb(0x43, 0x36); // Channel 0, lobyte/hibyte, mode 3 (square wave)
+outb(0x40, divisor & 0xFF); // Low byte
+outb(0x40, (divisor >> 8)); // High byte
+}
+```
+
+The base frequency is `1,193,180 Hz`. Dividing by 100 gives a divisor of `11,931` (`0x2E9B`),
+so the PIT fires approximately once every `10 ms`.
+
+# The Vector Table
+
+Each of the 256 IDT entries needs a small assembly stub — the vector. These stubs push
+the interrupt number, build a register frame, call the C handler, then return with `iret`.
+vectors.asm generates all 256 using NASM macros:
+
+```nasm
+%macro vector_no_err 1
+global vector%1
+vector%1:
+push dword 0 ; Dummy error code (uniform stack frame)
+push dword %1 ; Interrupt number
+jmp common_interrupt_handler
+%endmacro
+
+%macro vector_err 1
+global vector%1
+vector%1:
+; Error code already pushed by CPU
+push dword %1
+jmp common_interrupt_handler
+%endmacro
+Vectors 8, 10–14, 17, 21, 29, and 30 push a real error code; all others use a dummy zero
+to keep the stack layout identical. The table then defines all 256:
+
+nasm
+vector_no_err 0
+vector_no_err 1
+...
+vector_err 8
+...
+%assign i 32
+%rep 224
+vector_no_err i
+%assign i i+1
+%endrep
+```
+
+At the end, a data array collects all vector addresses so C can index them:
+
+```nasm
+section .data
+vectors:
+%assign i 0
+%rep 256
+dd vector %+ i
+%assign i i+1
+%endrep
+The Common Handler
+All 256 stubs funnel into a single routine:
+
+nasm
+common_interrupt_handler:
+pusha ; EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI (32 bytes)
+push ds
+push es
+push fs
+push gs
+
+    mov ax, 0x10        ; Kernel data segment
+    mov ds, ax
+    mov es, ax
+
+    push esp            ; Pass struct regs* to C handler
+    extern interrupt_handler
+    call interrupt_handler
+    pop eax
+
+    pop gs
+    pop fs
+    pop es
+    pop ds
+    popa
+    add esp, 8          ; Clean up error code + int number
+    iret
+```
+
+The push order matches `struct regs` in `idt.h`:
+
+```c
+struct regs {
+unsigned int gs, fs, es, ds; /_ Pushed last _/
+unsigned int edi, esi, ebp, esp, ebx, edx, ecx, eax; /_ pusha order _/
+unsigned int int*no, err_code; /* Pushed by our macro _/
+unsigned int eip, cs, eflags, useresp, ss; /_ Pushed by CPU on interrupt \_/
+} **attribute**((packed));
+```
+
+The segment registers are reloaded with `0x10` (kernel data) because the interrupt might
+have arrived from user space where `ds`/`es` point to user segments. The `push esp`
+passes a pointer to the entire frame on the stack to `interrupt_handler`.
+
+# Wiring the IDT
+
+Back in `idt.c`, `idt_init()` wires every vector as a `ring-0`interrupt gate:
+
+```c
+void idt_init()
+{
+pic_remap();
+timer_init(100);
+
+    extern unsigned int vectors[];
+    for (int i = 0; i < 256; i++)
+        idt_set_gate(i, vectors[i], 0x08, 0x8E);  // 0x8E = present, DPL 0, 32-bit interrupt gate
+
+    extern void isr_syscall();
+    idt_set_gate(0x80, (unsigned int)isr_syscall, 0x08, 0xEE);  // 0xEE = present, DPL 3
+
+    idtp.limit = (sizeof(struct idt_entry) * 256) - 1;
+    idtp.base  = (unsigned int)&idt;
+    asm volatile("lidt %0" : : "m"(idtp));
+    asm volatile("sti");
+
+}
+```
+
+Entry `0x80` (the syscall gate) is the only one with DPL 3 — the `0xEE` flag. All other
+gates are DPL 0 (`0x8E`), so user code cannot call them via `int`. After loading the IDT
+with `lidt`, `sti` enables interrupts. The PIT immediately starts ticking.
+
+<Feedback
+  icon
+  variant="info"
+  title="Why DPL 3 for int 0x80?"
+  description="The CPU checks the DPL of the gate against the CPL of the caller and the access type. A software interrupt (`int N`) from ring 3 can only enter a gate if its DPL is ≥ CPL — which means DPL 3. An interrupt gate with DPL 0 hit by `int` from ring 3 triggers a General Protection Fault. The syscalls document covers this mechanism in depth."
+/>
+
+# The C Interrupt Dispatcher
+
+`interrupt_handler` in `idt.c` is the central dispatch:
+
+```c
+void interrupt_handler(struct regs \*r)
+{
+if (r->int_no == 14) // Page fault
+vm_handle_fault(r);
+
+    if (r->int_no < 32)            // CPU exception
+        panic(exception_names[r->int_no]);
+
+    if (r->int_no >= 32 && r->int_no <= 47)   // IRQ
+    {
+        switch (r->int_no)
+        {
+        case IRQ0:  sched_tick();  break;     // Timer tick → reschedule
+        case IRQ1:  keyboard_handler(r); break; // Keyboard input
+        }
+        // Send EOI
+        if (r->int_no >= 40)
+            outb(PIC2_CMD, PIC_EOI);
+        outb(PIC1_CMD, PIC_EOI);
+    }
+
+}
+```
+
+Three paths:
+
+Vector 14 (Page Fault): forwarded to the vmm (virtual memory manager). The paging document
+covers `vm_handle_fault()`.
+
+Vectors 0–31 (Exceptions): handled as fatal errors. The kernel panics with the
+exception name. There is no recovery from a double fault or GPF in an educational
+kernel.
+
+Vectors 32–47 (`IRQ`s): the timer fires `sched_tick()` for preemption; the keyboard
+fires `keyboard_handler()` to buffer input. After handling, the `End-Of-Interrupt` (`EOI`)
+byte is sent to the PIC so it can deliver further interrupts. IRQs from the slave PIC
+(8–15) require `EOI` to both the slave and master.
+
+# arch_init: Bringing It All Together
+
+`arch_init.c` is the orchestrator. It receives the Multiboot magic and info struct from
+`boot.asm` and runs every initialization step in the correct order:
+
+```c
+void arch_init(unsigned int magic, multiboot_info_t \*mb_info)
+{
+if (magic != 0x2BADB002)
+{
+kprint("WRONG MULTIBOOT MAGIC!", RED, 1);
+asm volatile("cli; hlt");
+for (;;) asm volatile("nop");
+}
+
+    clear_screen();
+    dump_multiboot_info(mb_info);
+
+    // 1. MUPIXFS early init (mount initrd from multiboot modules)
+    if (mb_info->flags & (1 << 3) && mb_info->mods_count > 0)
+        mupixfs_init((void *)((multiboot_module_t *)mb_info->mods_addr)->mod_start);
+
+    // 2. Paging (identity-map low memory)
+    paging_init(mb_info);
+
+    // 3. Physical memory manager (parse memory map, track free pages)
+    pmm_init(mb_info);
+
+    // 4. Heap allocator (build free list from free regions)
+    kmalloc_init(pmm_get_regions(&count), count);
+
+    // 5. Virtual memory manager (hook page fault handler)
+    vm_init();
+
+    // 6. GDT + TSS
+    gdt_init();
+
+    // 7. IDT + PIC + PIT
+    idt_init();
+
+    // 8. Scheduler (create bootstrap task)
+    sched_init();
+
+    // 9. Hand off to architecture-independent kernel
+    extern void kmain(void);
+    kmain();
+
+}
+```
+
+<Feedback
+  icon
+  variant="danger"
+  title="Init order is not arbitrary"
+  description="Paging must come before PMM because the memory map parsing may reference high addresses that only exist after identity mapping. PMM must come before `kmalloc_init()` because the heap needs to know which pages are free. The GDT and IDT must come before the scheduler because the scheduler calls `tss_set_stack()` and enables timer interrupts. Reordering any of these steps will cause subtle, hard-to-debug failures."
+/>
+
+The magic number check is the first line of defense. If GRUB did not load the kernel
+correctly, the kernel stops immediately rather than executing with corrupted state.
+
+After `arch_init()` calls `kmain()`, the architecture-specific boot is complete. The
+kernel is now running in a predictable environment: protected mode, paging enabled,
+interrupts firing, and memory allocators ready. `kmain()` spawns the first user process
+and the system comes to life.
+
+# What Happens If It Goes Wrong
+
+The kernel handles three failure modes during boot:
+
+Wrong magic: GRUB misconfiguration. The kernel prints an error and halts (`asm volatile("hlt")`). There is
+no recovery path.
+
+CPU exceptions during `init`: caught by `interrupt_handler` and forwarded to
+`panic()`. The panic handler prints the exception type and halts.
+
+Missing Multiboot modules (no `initrd`): the MUPIXFS init is skipped. The kernel
+boots without a filesystem; `kmain()` will fail to load `init` and the system will
+halt.
+
+Key Design Decisions
+
+<Table
+  data={{
+    headers: [{ content: "Decision" }, { content: "Why" }],
+    rows: [
+      [
+        "Separate assembly entry point",
+        "C needs a stack and segment registers; assembly sets up both before calling C",
+      ],
+      [
+        "Dummy error codes for all exceptions",
+        "A uniform stack frame makes the C handler simpler and prevents bugs when walking the saved state",
+      ],
+      [
+        "Identity mapping",
+        "Simplifies the boot sequence; physical addresses remain valid virtual addresses until the kernel is ready for a full page table",
+      ],
+      [
+        "100 Hz timer",
+        "Fast enough for responsive scheduling, slow enough that interrupt overhead is negligible",
+      ],
+      [
+        "LDT for user segments",
+        "Cleaner separation than putting ring-3 descriptors in the GDT, and necessary if per-process segments were ever added",
+      ],
+    ],
+  }}
+/>
+What Comes Next Once `arch_init()` returns into `kmain()`, the kernel moves into
+architecture-independent territory. The next document — Paging — dives into how
+`paging_init()` sets up the page directory and enables virtual memory, then
+Kernel Memory Management covers the physical allocator and the heap.
+
+<Table
+  data={{
+    headers: [{ content: "Page" }, { content: "What it covers" }],
+    rows: [
+      ["paging", "Identity mapping, page directory structure, enabling paging"],
+      ["kernel-mm", "Physical memory manager, kmalloc, virtual memory API"],
+      ["multitasking", "Task creation, context switching, scheduling"],
+      ["syscalls", "How int 0x80 bridges user space and the kernel"],
+    ],
+  }}
+/>

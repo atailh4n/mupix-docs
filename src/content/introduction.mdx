@@ -1,0 +1,111 @@
+---
+title: "Introduction"
+summary: "What MUPIX is, what you will learn from it, and how the project is organized."
+updatedAt: "2026-05-04"
+navLabel: "Introduction"
+navIcon: "document"
+---
+
+MUPIX is an educational operating system for the x86 (i386) architecture. It is not meant
+to replace Linux or be used on real hardware day-to-day — it exists so you can read every
+line of it, understand what each piece does, and see how a real operating system is built
+from scratch.
+
+If you have ever wondered what actually happens between the moment you press the power
+button and the moment a shell prompt appears, MUPIX is a codebase small enough to answer
+that question completely.
+
+## What You Will Learn
+
+Working through MUPIX exposes you to the fundamental concepts that every operating system
+is built on. You do not need prior OS knowledge — just familiarity with C and a curiosity
+about how computers work at a low level.
+
+<Table
+  data={{
+    headers: [{ content: "Topic" }, { content: "What MUPIX shows you" }],
+    rows: [
+      [
+        "Boot process",
+        "How GRUB hands control to the kernel, what the CPU state looks like at entry",
+      ],
+      [
+        "Segmentation & paging",
+        "How x86 virtual memory works, how the kernel maps physical RAM",
+      ],
+      [
+        "Physical memory management",
+        "How the kernel tracks which pages of RAM are free",
+      ],
+      [
+        "Heap allocation",
+        "How kmalloc and free work internally — first-fit, coalescing",
+      ],
+      [
+        "Interrupts & exceptions",
+        "How the IDT is set up, how hardware signals are handled",
+      ],
+      [
+        "System calls",
+        "How user programs ask the kernel to do things via int 0x80",
+      ],
+      [
+        "Processes & scheduling",
+        "How the kernel creates tasks, switches between them, and preempts them",
+      ],
+      [
+        "Filesystems",
+        "How MUPIXFS stores and loads programs from a disk image",
+      ],
+      ["ELF loading", "How the kernel parses and executes compiled programs"],
+      [
+        "User space",
+        "How a minimal C runtime and shell work on top of the kernel",
+      ],
+    ],
+  }}
+/>
+
+## How the Project Is Organized
+
+MUPIX is split into layers. Each layer only depends on the layers below it — this makes it
+possible to read the code top-down or bottom-up.
+
+```
+mupix/
+├── arch/i386/          # Everything specific to the x86 CPU
+│   ├── boot/           # Boot assembly: entry point, interrupt vectors, syscall entry, context switch
+│   ├── kernel/         # GDT, IDT, paging, task management, syscall dispatch
+│   └── drivers/        # VGA text output, keyboard input
+│
+├── kernel/             # Architecture-independent kernel core
+│   ├── mm/             # Physical memory manager, heap allocator, virtual memory, scheduler
+│   ├── fs/             # MUPIXFS filesystem driver
+│   └── process/        # ELF loader
+│
+├── libc/               # Minimal C standard library (used by both kernel and user space)
+│
+├── user/
+│   ├── init/           # First user-space process — launched by the kernel at startup
+│   └── shell/          # Interactive shell
+│
+├── tools/
+│   └── mkmupixfs.c     # Host tool that builds the filesystem image
+│
+└── docsmdx/            # This documentation
+```
+
+The separation between `arch/` and `kernel/` is intentional. If MUPIX were ever ported to
+ARM or RISC-V, the `kernel/` directory would stay almost entirely unchanged — only the
+`arch/` layer would need a new implementation.
+
+## What Gets Built
+
+Running `make ARCH=i386` produces two files:
+
+- **`kernel.bin`** — the kernel binary, loaded by GRUB via the Multiboot standard.
+- **`mupixfs.img`** — a filesystem image containing `init` and `shell`, mounted by the
+  kernel as its initial ramdisk.
+
+QEMU boots both together. The kernel initializes hardware, mounts the image, loads `init`
+as the first user-space process, which then launches `shell`.

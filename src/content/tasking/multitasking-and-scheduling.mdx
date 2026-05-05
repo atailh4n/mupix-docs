@@ -1,0 +1,428 @@
+---
+title: "Multitasking & Scheduling"
+summary: "How MUPIX creates processes, switches between them, and preempts them with a timer-driven round-robin scheduler — from the task descriptor to the assembly context switch."
+updatedAt: "2026-05-05"
+navLabel: "Multitasking"
+navIcon: "cpu"
+---
+
+A single-tasking kernel runs one thing at a time and waits for it to finish before doing
+anything else. A multitasking kernel runs many things at once — or more precisely, it
+switches between them fast enough that they appear to run simultaneously. This document
+explains how MUPIX implements multitasking: what a process is, how the kernel switches
+between processes, and how a hardware timer forces switches to happen even if a process
+never voluntarily gives up the CPU.
+
+## What is a Process?
+
+From the CPU's perspective, a process is nothing more than a saved set of register values
+and a stack. When the CPU is "running process A", it means the CPU's registers contain A's
+values and the stack pointer points to A's stack. Switching to process B means saving A's
+registers somewhere, loading B's registers, and jumping to wherever B left off.
+
+The kernel wraps this saved state in a **task descriptor** — a struct that holds
+everything needed to pause and resume a process.
+
+MUPIX has two task descriptor types that serve different roles:
+
+<Table
+  data={{
+    headers: [
+      { content: "Struct" },
+      { content: "File" },
+      { content: "Purpose" },
+    ],
+    rows: [
+      [
+        "task_t",
+        "kernel/include/kernel/task.h",
+        "High-level process descriptor — PID, parent, page directory, entry point",
+      ],
+      [
+        "sched_task_t",
+        "kernel/include/kernel/sched.h",
+        "Scheduler descriptor — state, time slice, saved ESP, queue links",
+      ],
+    ],
+  }}
+/>
+
+In the current MUPIX design these are separate structs. `task_t` holds the OS-level
+concept of a process; `sched_task_t` holds what the scheduler needs to manage it.
+
+```c
+// kernel/include/kernel/task.h
+typedef struct task {
+    uint32_t  pid;
+    uint32_t  parent_pid;
+    void    (*entry)();        // entry point function pointer
+    uint32_t  esp;             // saved stack pointer
+    uint32_t  stack_base;      // base of this task's stack
+    uint32_t  kernel_stack;    // kernel stack for ring transitions
+    uint32_t  page_directory;  // physical address of this task's page directory
+    int       state;
+    struct task *next;
+} task_t;
+
+// kernel/include/kernel/sched.h
+typedef struct sched_task {
+    uint32_t      pid;
+    task_state_t  state;       // RUNNING, READY, BLOCKED, ZOMBIE
+    uint8_t       priority;
+    uint8_t       time_slice;  // ticks remaining before preemption
+    uint32_t      run_time;    // total ticks this task has run
+
+    void        (*entry)(void);
+    uint32_t      esp;             // saved stack pointer (the context)
+    uint32_t      stack_base;
+    uint32_t      kernel_stack_top;
+
+    struct sched_task *next;       // circular linked list
+} sched_task_t;
+```
+
+The four task states form a simple state machine:
+
+```
+         sched_add_task()
+              │
+              ▼
+           READY  ◀────────────────────────────┐
+              │                                 │
+              │  sched_schedule() picks it      │
+              ▼                                 │
+          RUNNING ──── time slice expires ──────┘
+              │
+              │  task_exit() / sys_exit
+              ▼
+           ZOMBIE
+```
+
+`BLOCKED` is defined but not yet wired — it is the state a task would enter when waiting
+on I/O or a `sys_wait` that has no child ready yet.
+
+## The Scheduler: Round Robin
+
+The scheduler lives in `kernel/mm/sched.c`. It maintains a **circular linked list** of
+`sched_task_t` descriptors — the ready queue. Every task points to the next, and the last
+task points back to the first.
+
+```
+current
+   │
+   ▼
+[kernel task] ──▶ [init] ──▶ [shell] ──┐
+      ▲                                 │
+      └─────────────────────────────────┘
+```
+
+`sched_init()` bootstraps the scheduler by creating a descriptor for the currently
+running kernel main thread — the flow of execution that has been running since `boot.asm`
+handed off to `arch_init()`:
+
+```c
+void sched_init(void) {
+    sched_task_t *kernel_task = (sched_task_t *)kmalloc(sizeof(sched_task_t));
+    memset(kernel_task, 0, sizeof(sched_task_t));
+
+    kernel_task->pid        = next_pid++;
+    kernel_task->state      = TASK_RUNNING;
+    kernel_task->time_slice = 10;
+
+    kernel_task->next = kernel_task;  // circular — points to itself initially
+    ready_queue = kernel_task;
+    current     = kernel_task;
+}
+```
+
+<Feedback
+  icon
+  variant="info"
+  title="The kernel task is task 1"
+  description="PID 0 is conventionally reserved or unused. The kernel bootstrap task gets PID 1 from next_pid++. When init and shell are created they get PIDs 2 and 3. This matches the rough convention of Unix systems where PID 1 is init."
+/>
+
+### Picking the Next Task
+
+`sched_schedule()` walks the circular list from the current task looking for the next one
+in the `READY` state:
+
+```c
+void sched_schedule(void) {
+    sched_task_t *old  = current;
+    sched_task_t *next = current->next;
+
+    while (next != current) {
+        if (next->state == TASK_READY) break;
+        next = next->next;
+    }
+
+    if (next != current && next->state == TASK_READY) {
+        if (old->state == TASK_RUNNING)
+            old->state = TASK_READY;       // preempted, back to ready
+        next->state = TASK_RUNNING;
+
+        if (next->kernel_stack_top)
+            tss_set_stack(next->kernel_stack_top);  // update TSS for ring transitions
+
+        current = next;
+        switch_to_task(&old->esp, current->esp);    // the actual context switch
+    }
+    // If no other task is ready, keep running the current one
+}
+```
+
+Two things to pay attention to:
+
+**`tss_set_stack(next->kernel_stack_top)`** — before switching to a user-mode task, the
+TSS `esp0` field must be updated to point at that task's kernel stack. When the task
+later makes a syscall or gets interrupted, the CPU uses this value to switch stacks on
+the ring 0 transition. Getting this wrong means a syscall from the wrong task corrupts
+another task's kernel stack. The arch-i386 document covers the TSS in detail.
+
+**`switch_to_task(&old->esp, current->esp)`** — this is where the actual CPU register
+swap happens. It is implemented in assembly.
+
+### The Timer: Preemption
+
+Without preemption, a task that never calls `task_yield()` would run forever. The PIT
+(Programmable Interval Timer) fires IRQ 0 at 100 Hz — every 10 ms — and the interrupt
+dispatcher calls `sched_tick()`:
+
+```c
+void sched_tick(void) {
+    if (!current) return;
+
+    current->run_time++;
+
+    if (current->time_slice > 0)
+        current->time_slice--;
+
+    if (current->time_slice == 0) {
+        current->time_slice = 10;   // reset for next turn
+        sched_schedule();           // time is up — switch
+    }
+}
+```
+
+Each task gets a time slice of 10 ticks — 100 ms of CPU time. When it hits zero,
+`sched_schedule()` fires and the next READY task runs. The preempted task's slice is
+reset to 10 so it gets a full turn next time around.
+
+<Feedback
+  icon
+  variant="info"
+  title="10 ticks × 10 ms = 100 ms per task"
+  description="With a 100 Hz timer and a slice of 10 ticks, each task gets roughly 100 ms before being preempted. With two tasks running, each gets the CPU about 5 times per second. This is coarse but sufficient for an educational kernel — production schedulers use much finer granularity and dynamic time slices."
+/>
+
+## The Context Switch
+
+The context switch is the most critical piece of the multitasking system. It is
+implemented in `arch/i386/boot/switch.asm`:
+
+```nasm
+global switch_to_task
+switch_to_task:
+    ; Arguments on stack: [esp+4] = old_esp pointer, [esp+8] = new_esp value
+    mov eax, [esp+4]    ; eax = address of old task's esp field
+    mov ecx, [esp+8]    ; ecx = new task's saved esp value
+
+    ; Save callee-saved registers of the OLD task onto its stack
+    push ebx
+    push esi
+    push edi
+    push ebp
+
+    ; Save the current stack pointer into old task's descriptor
+    mov [eax], esp
+
+    ; Load the new task's stack pointer
+    mov esp, ecx
+
+    ; Restore callee-saved registers of the NEW task from its stack
+    pop ebp
+    pop edi
+    pop esi
+    pop ebx
+
+    ; Return — but now we're on the new task's stack,
+    ; so ret jumps to wherever the new task last called switch_to_task from
+    ret
+```
+
+This is worth reading slowly because it is doing something subtle.
+
+**Before the switch,** the old task's stack looks like:
+
+```
+          ┌──────────────┐  ← esp (after push ebp/edi/esi/ebx)
+          │     ebp      │
+          │     edi      │
+          │     esi      │
+          │     ebx      │
+          │  return addr │  ← where switch_to_task was called from
+          │   new_esp    │  argument 2
+          │   &old_esp   │  argument 1
+          └──────────────┘
+```
+
+`mov [eax], esp` saves the stack pointer — the whole saved state — into the old task's
+`sched_task_t.esp` field. The old task is now fully suspended. Its entire context is
+captured by that single pointer.
+
+**After `mov esp, ecx`,** the CPU is now using the new task's stack. The new task had
+previously been suspended at the same point — inside `switch_to_task`, right after saving
+its own registers. So `pop ebp / pop edi / pop esi / pop ebx` restore the new task's
+registers, and `ret` jumps back to wherever the new task was when it was last preempted.
+
+<Feedback
+  icon
+  variant="warning"
+  title="A new task's first switch is different"
+  description="When a brand-new task runs for the first time it has never been through switch_to_task. Its stack must be manually set up to look like it was suspended there — with the entry point address where the return address would be and placeholder register values on top. task_create() handles this stack setup before adding the task to the scheduler."
+/>
+
+## Adding Tasks to the Scheduler
+
+`sched_add_task()` inserts a new task into the circular list after the current task:
+
+```c
+void sched_add_task(sched_task_t *task) {
+    task->state = TASK_READY;
+    task->next  = current->next;   // new task points to what current pointed to
+    current->next = task;          // current now points to new task
+}
+```
+
+Inserting after `current` means the new task runs on the very next scheduler tick — it
+gets priority over tasks further around the ring. This is intentional for `fork()` and
+`execve()` where you usually want the child to start promptly.
+
+## Task Exit
+
+When a task calls `sys_exit()`, the kernel calls `sched_exit()`:
+
+```c
+void sched_exit(int status) {
+    (void)status;
+    current->state = TASK_ZOMBIE;
+    sched_schedule();   // switch to next task immediately
+    panic("SCHED: System idle after last task exit");
+}
+```
+
+The task is marked `TASK_ZOMBIE` — it stays in the list but `sched_schedule()` skips it
+because it is not `TASK_READY`. The `panic` after `sched_schedule()` handles the
+degenerate case where no other runnable task exists.
+
+<Feedback
+  icon
+  variant="warning"
+  title="Zombie tasks are never reaped"
+  description="TASK_ZOMBIE descriptors stay in the circular list permanently. In a full OS, the parent process would call wait() to collect the exit status and free the descriptor — this is called reaping. MUPIX's sys_wait is a stub (always returns -1), so zombie descriptors accumulate. For a kernel with a small fixed number of tasks this is fine; for a long-running system it would eventually exhaust kmalloc memory."
+/>
+
+## How fork() Works
+
+`sys_fork()` calls `task_fork()`, which creates a child process that is a copy of the
+parent. The high-level steps are:
+
+1. Allocate a new `task_t` and `sched_task_t` with `kmalloc`.
+2. Allocate a new kernel stack for the child.
+3. Copy the parent's register frame (the `struct regs *` passed in from the syscall
+   handler) onto the child's kernel stack.
+4. Set `child_regs->eax = 0` — so when the child resumes it sees 0 as the fork return
+   value, while the parent gets the child's PID.
+5. Set up the child's saved ESP to point into its kernel stack at the copied frame.
+6. Call `sched_add_task()` to insert the child into the ready queue.
+
+The parent and child share the same page directory for now — MUPIX does not implement
+copy-on-write. This means they share all memory, which is unsafe for a real OS but
+keeps the implementation simple for educational purposes.
+
+## How execve() Works
+
+`task_execve()` replaces the current task's execution context with a new ELF binary:
+
+1. Find the file in MUPIXFS by path.
+2. Parse the ELF header and load each program segment into memory via `vm_map_page()`.
+3. Allocate a new user stack.
+4. Update the current task's saved registers so that when the syscall returns, EIP
+   points to the ELF entry point and ESP points to the new stack.
+
+Because `execve` modifies the current task in place rather than creating a new one, the
+PID and scheduler slot stay the same. The task continues running — just with a completely
+different program.
+
+## The Full Boot Sequence for Multitasking
+
+```
+arch_init()
+  └─ sched_init()            Create kernel task descriptor (PID 1)
+       └─ kmain()
+            └─ task_bootstrap()
+                 ├─ task_create(init_entry)    Allocate task, set up stack, sched_add_task()
+                 └─ sti / first timer tick
+                       └─ sched_tick()
+                            └─ sched_schedule()
+                                 └─ switch_to_task()   Kernel task → init
+                                       └─ init runs, calls execve("init")
+                                            └─ loads ELF, enters user mode
+```
+
+The kernel task runs briefly to create `init`, then the first timer tick preempts it and
+the scheduler hands control to `init`. From that point on the kernel task only runs again
+when no user task is READY.
+
+## What Is Not Implemented Yet
+
+<Table
+  data={{
+    headers: [{ content: "Feature" }, { content: "Status" }],
+    rows: [
+      [
+        "TASK_BLOCKED state",
+        "Defined but not used — tasks busy-wait or yield instead of blocking",
+      ],
+      [
+        "sys_wait / zombie reaping",
+        "Stub — parent cannot collect child exit status",
+      ],
+      [
+        "Copy-on-write fork",
+        "Not present — parent and child share a page directory unsafely",
+      ],
+      [
+        "Per-process page directories",
+        "Not present — all tasks share the kernel page directory",
+      ],
+      [
+        "Priority scheduling",
+        "priority field exists in sched_task_t but is not used by sched_schedule()",
+      ],
+      [
+        "Sleep / wake-up mechanism",
+        "sys_sleep is a yield loop, not a real sleep",
+      ],
+    ],
+  }}
+/>
+
+## What Comes Next
+
+<Table
+  data={{
+    headers: [{ content: "Page" }, { content: "What it covers" }],
+    rows: [
+      [
+        "syscalls",
+        "The int 0x80 interface — how fork, execve, exit, and yield reach the kernel from user space",
+      ],
+      [
+        "mupixfs",
+        "How the filesystem image is structured and how execve finds and loads ELF binaries from it",
+      ],
+    ],
+  }}
+/>

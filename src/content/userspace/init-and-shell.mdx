@@ -1,0 +1,332 @@
+---
+title: "User Space: init and shell"
+summary: "How MUPIX transitions from kernel mode to user space, what definit does as the first process, and how the shell uses syscalls to provide an interactive prompt."
+updatedAt: "2026-05-05"
+navLabel: "Shell & Init"
+navIcon: "terminal"
+---
+
+Everything documented so far has been kernel code — running in Ring 0, with full access
+to hardware and memory. At some point the kernel has to hand control to a user program.
+This document covers how that transition happens and what the two user-space programs —
+`init` and `shell` — actually do.
+
+## The Transition to User Space
+
+After `arch_init()` finishes setting up hardware, it calls `kmain()`. `kmain()` loads
+`init` from MUPIXFS and launches it as the first user-mode process via `task_bootstrap()`
+and `execve`. From that point on, everything visible to the user runs in Ring 3.
+
+```
+kernel (Ring 0)
+    │
+    │  kmain() → task_bootstrap() → execve("init")
+    ▼
+init  (Ring 3, PID 2)
+    │
+    │  fork() → execve("shell")
+    ▼
+shell (Ring 3, PID 3+)
+```
+
+The kernel never "goes away" — it is still there handling interrupts, syscalls, and the
+scheduler. But from the user's perspective, everything starts with `init`.
+
+## definit: The First Process
+
+`user/init/init.c` implements `definit` — MUPIX's equivalent of Unix `init`. Its job is
+simple: fork a child, exec `shell` in the child, and wait for it to exit.
+
+```c
+int main(int argc, char *argv[])
+{
+    printf("definit: Starting interactive shell...\n");
+
+    int pid = fork();
+
+    if (pid == 101) {
+        // Child: exec shell
+        char *argv[] = {"shell", NULL};
+        execve("shell", argv, NULL);
+        printf("definit: exec failed!");
+        exit(1);
+    }
+    else if (pid > 0) {
+        // Parent: wait for shell to exit
+        int status;
+        wait(&status);
+        printf("definit: Shell exited with status %d, respawning...", status);
+    }
+    else {
+        printf("definit: fork failed!");
+    }
+
+    return 0;
+}
+```
+
+<Accordion title="Why does init check for pid == 101 instead of pid == 0?">
+
+In standard Unix, `fork()` returns 0 to the child and the child's PID to the parent.
+MUPIX follows the same convention in principle — `sys_fork` returns 0 to the child via
+`child_regs->eax = 0`. However, the check here is `pid == 101`, not `pid == 0`.
+
+This is a known quirk in the current MUPIX implementation. PIDs are assigned
+sequentially starting from 1 (the kernel task). By the time `init` forks, the next
+available PID happens to be around 101 depending on how many internal tasks were
+created during boot. The child check `pid == 101` is effectively hardcoded to the
+expected PID value rather than the portable `pid == 0`.
+
+This means if the boot sequence creates more or fewer tasks before `init` runs, the
+fork check will break silently — the child will fall through to the parent branch and
+try to `wait()` for a child it never spawned.
+
+The correct fix is `if (pid == 0)` — matching standard Unix semantics.
+
+</Accordion>
+
+The parent calls `wait(&status)` after forking. As documented in the syscalls page,
+`sys_wait` is currently a stub that yields once and returns -1. So in practice the parent
+does not actually block — it falls through immediately and prints the "respawning" message
+without the shell having exited. The `while(1)` respawn loop is also commented out.
+
+This means `definit` is effectively a launcher right now, not a real init daemon. A real
+init would loop forever, respawning the shell whenever it exits.
+
+## The Shell
+
+`user/shell/shell.c` is a simple command-line interpreter. It runs an infinite loop:
+print a prompt, read a line, match the command, execute it.
+
+```c
+int main(int argc, char *argv[])
+{
+    printf("MUPIX Shell v0.1\n");
+    printf("Type 'help' for commands.\n");
+
+    while (1) {
+        syscall(1, (uint32_t)"> ", 15, 0);  // print prompt via sys_print
+        memset(cmd, 0, sizeof(cmd));
+        gets(cmd, sizeof(cmd));              // blocking read via sys_read loop
+
+        if      (strcmp(cmd, "help")    == 0) { ... }
+        else if (strcmp(cmd, "version") == 0) { ... }
+        else if (strcmp(cmd, "clear")   == 0) { ... }
+        else if (strcmp(cmd, "exit")    == 0) { return 0; }
+        else if (strcmp(cmd, "reboot")  == 0) { ... }
+        else if (strlen(cmd) > 0)
+            printf("Unknown command: %s\n", cmd);
+    }
+}
+```
+
+### Available Commands
+
+<Table
+  data={{
+    headers: [
+      { content: "Command" },
+      { content: "What it does" },
+      { content: "Syscalls used" },
+    ],
+    rows: [
+      [
+        "help",
+        "Prints the list of available commands",
+        "printf → sys_print (1)",
+      ],
+      ["version", "Prints MUPIX v0.4", "printf → sys_print (1)"],
+      ["clear", "Clears the VGA screen", "sys_clear (2) directly"],
+      [
+        "exit",
+        "Returns from main — triggers sys_exit via libc crt0",
+        "sys_exit (5) via return",
+      ],
+      [
+        "reboot",
+        "Sleeps 30 ticks then reboots",
+        "sys_sleep (8), sys_reboot (9)",
+      ],
+    ],
+  }}
+/>
+
+### How Input Works
+
+The prompt is printed with a direct `syscall(1, "> ", 15, 0)` rather than `printf`.
+This bypasses the stdio buffer and ensures the prompt appears immediately before
+blocking on input.
+
+Input is collected by `gets()` from `libc/src/unistd.c`, which internally calls
+`syscall(11, ...)` in a loop to read one character at a time, echo it to screen, and
+handle backspace. The shell never sees individual keystrokes — it just calls `gets()` and
+gets back a null-terminated string when the user presses Enter. The syscalls document
+covers `gets()` in detail.
+
+### How reboot Works
+
+```c
+else if (strcmp(cmd, "reboot") == 0) {
+    printf("Rebooting in 30 ticks (around 3-4 seconds)...\n");
+    syscall(8, (uint32_t)30, 0, 0);   // sys_sleep: yield 30 times
+    syscall(9, 0, 0, 0);              // sys_reboot: keyboard controller reset
+    return 0;
+}
+```
+
+`sys_sleep(30)` yields to other tasks 30 times — giving the printf output a chance to
+flush and giving the user a moment to see the message. Then `sys_reboot` fires the
+keyboard controller reset line and the machine restarts. The `return 0` after it is
+unreachable but silences a compiler warning.
+
+### How exit Works
+
+When the shell returns from `main()`, control goes back to `libc/src/crt0.asm` — the
+C runtime startup code that was the actual entry point. `crt0` called `main()` and when
+`main()` returns, `crt0` calls `exit(0)` which calls `syscall(5, 0, 0, 0)` — `sys_exit`.
+The kernel marks the task as `TASK_ZOMBIE` and the scheduler moves on.
+
+## The libc Layer
+
+Both `init` and `shell` are compiled against MUPIX's minimal `libc/`. The functions they
+use map directly to syscalls:
+
+<Table
+  data={{
+    headers: [
+      { content: "libc function" },
+      { content: "Defined in" },
+      { content: "Syscall(s) used" },
+    ],
+    rows: [
+      ["printf()", "libc/src/stdio.c", "sys_print (1) for output"],
+      [
+        "gets()",
+        "libc/src/unistd.c",
+        "sys_read (11) per character, sys_print (1) for echo",
+      ],
+      ["fork()", "libc/src/unistd.c", "sys_fork (4)"],
+      ["execve()", "libc/src/unistd.c", "sys_execve (6)"],
+      ["exit()", "libc/src/unistd.c", "sys_exit (5)"],
+      ["wait()", "libc/src/unistd.c", "sys_wait (10)"],
+      ["strlen / strcmp / memset", "libc/src/string.c", "No syscalls — pure C"],
+    ],
+  }}
+/>
+
+There is no dynamic linking. Every user program is statically linked against these libc
+sources at build time. The Makefile lists them explicitly in `LIBC_USER_OBJS`:
+
+```makefile
+LIBC_USER_OBJS = \
+    libc/src/crt0.o    \
+    libc/src/string.o  \
+    libc/src/stdlib.o  \
+    libc/src/syscall.o \
+    libc/src/stdio.o   \
+    libc/src/unistd.o
+```
+
+## Build Flags for User Programs
+
+User programs are compiled with flags that make them freestanding — they do not assume a
+host OS exists:
+
+```makefile
+USER_CFLAGS = -m32 -fno-stack-protector -fno-builtin -nostdinc \
+              -fno-pie -ffreestanding -Ilibc/include
+```
+
+<Table
+  data={{
+    headers: [{ content: "Flag" }, { content: "Why it is needed" }],
+    rows: [
+      [
+        "-m32",
+        "Produce 32-bit x86 code — must match the kernel's architecture",
+      ],
+      [
+        "-fno-stack-protector",
+        "Disable stack canaries — the kernel has no way to handle the canary check failure",
+      ],
+      [
+        "-fno-builtin",
+        "Do not replace standard functions with GCC built-ins — use our libc versions",
+      ],
+      [
+        "-nostdinc",
+        "Do not search system include paths — only libc/include is used",
+      ],
+      [
+        "-fno-pie",
+        "Disable position-independent executable — the ELF loader maps programs at fixed addresses",
+      ],
+      [
+        "-ffreestanding",
+        "Tell GCC there is no hosted C environment — no standard startup, no OS assumptions",
+      ],
+    ],
+  }}
+/>
+
+Linking uses `user/user.ld` to place the program at the correct virtual address so the
+ELF loader can map it without relocation.
+
+## What Is Not Implemented Yet
+
+<Table
+  data={{
+    headers: [{ content: "Feature" }, { content: "Status" }],
+    rows: [
+      [
+        "Shell arguments / argc parsing",
+        "Not present — all commands are fixed strings",
+      ],
+      [
+        "Running user programs from shell",
+        "Not present — shell cannot execve arbitrary programs",
+      ],
+      [
+        "init respawn loop",
+        "Commented out — init does not restart shell after exit",
+      ],
+      [
+        "fork() child detection",
+        "Buggy — checks pid == 101 instead of pid == 0",
+      ],
+      [
+        "wait() blocking",
+        "sys_wait is a stub — init does not actually wait for shell",
+      ],
+      ["Environment variables", "Not present — execve envp is always NULL"],
+    ],
+  }}
+/>
+
+## What Comes Next
+
+You have now read through the entire MUPIX stack — from the Multiboot header in
+`boot.asm` to the shell prompt in `shell.c`. Every layer builds on the one below it:
+
+```
+shell / init          ← user/
+    │  syscalls
+    ▼
+kernel services       ← arch/i386/kernel/syscall.c
+    │  scheduling
+    ▼
+task management       ← kernel/mm/sched.c, arch/i386/kernel/task.c
+    │  allocation
+    ▼
+heap + PMM            ← kernel/mm/kmalloc.c, kernel/mm/pmm.c
+    │  address translation
+    ▼
+paging                ← arch/i386/kernel/paging.c
+    │  hardware setup
+    ▼
+GDT / IDT / boot      ← arch/i386/boot/, arch/i386/kernel/
+```
+
+If you want to extend MUPIX, natural next steps are fixing the `fork()` child check,
+implementing a real `sys_wait`, adding a command to run arbitrary programs from the
+shell, or porting the architecture layer to ARM or RISC-V using the `adding-arch` guide.

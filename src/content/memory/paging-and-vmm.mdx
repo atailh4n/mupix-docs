@@ -1,0 +1,428 @@
+---
+title: "Paging & Virtual Memory"
+summary: "How MUPIX sets up x86 two-level paging, identity-maps physical RAM, and provides a high-level virtual memory API on top of raw page tables."
+updatedAt: "2026-05-05"
+navLabel: "Paging"
+navIcon: "layers"
+---
+
+Before any C code in MUPIX can safely use a pointer, the kernel must tell the CPU how to
+translate addresses. That translation mechanism is **paging**. This document explains what
+paging is, how the x86 hardware implements it, and exactly what MUPIX does to set it up.
+
+## What is Paging?
+
+Every address a program uses — including the kernel itself — is a **virtual address**. The
+CPU does not send virtual addresses to RAM directly. Instead, it walks a structure called
+a **page table** to translate each virtual address into a **physical address** before the
+memory access happens. This translation is done in hardware, transparently, on every
+single memory access.
+
+This separation between virtual and physical addresses is what makes several important
+things possible:
+
+- Two processes can use the same virtual address range without interfering with each other
+  (each gets its own page table).
+- The kernel can protect its own memory from user programs — user-mode page table entries
+  are marked so the CPU refuses access from Ring 3.
+- Memory does not need to be physically contiguous — a program can have a large contiguous
+  virtual address space backed by scattered physical pages.
+
+<Feedback
+  icon
+  variant="info"
+  title="MUPIX currently uses identity mapping"
+  description="In MUPIX, virtual addresses equal physical addresses for all mapped memory. This is the simplest possible setup — it means all pointers work the same way before and after paging is enabled. Per-process page tables (where each process has a private virtual address space) are a natural next step but are not yet implemented."
+/>
+
+## How x86 Paging Works
+
+x86 uses a **two-level page table** structure. Every virtual address is split into three
+fields:
+
+```
+ 31          22 21          12 11           0
+ ┌────────────┬──────────────┬──────────────┐
+ │  PD Index  │   PT Index   │    Offset    │
+ │  (10 bits) │   (10 bits)  │   (12 bits)  │
+ └────────────┴──────────────┴──────────────┘
+```
+
+- **PD Index** (bits 31–22): selects one of 1024 entries in the **Page Directory**.
+- **PT Index** (bits 21–12): selects one of 1024 entries in the **Page Table** that the
+  Page Directory entry points to.
+- **Offset** (bits 11–0): the byte offset within the 4 KB page.
+
+The CPU starts from a special register called **CR3**, which holds the physical address of
+the Page Directory. It then does two table lookups and adds the offset to get the final
+physical address. This whole process is called a **page walk** and is done entirely in
+hardware.
+
+```
+CR3 ──▶ [ Page Directory ]
+              │
+              │  PD Index selects one entry
+              ▼
+         [ Page Table ]
+              │
+              │  PT Index selects one entry
+              ▼
+         Physical Page + Offset  ──▶  RAM
+```
+
+Each entry in both the Page Directory and Page Tables is a 32-bit value. The lower 12
+bits are flags; the upper 20 bits are the physical address of the next level (or the page
+itself).
+
+<Table
+  data={{
+    headers: [{ content: "Flag" }, { content: "Bit" }, { content: "Meaning" }],
+    rows: [
+      [
+        "PAGE_PRESENT",
+        "0",
+        "This entry is valid. If 0, any access triggers a Page Fault.",
+      ],
+      [
+        "PAGE_RW",
+        "1",
+        "If 1, the page is readable and writable. If 0, read-only.",
+      ],
+      [
+        "PAGE_USER",
+        "2",
+        "If 1, Ring 3 code can access this page. If 0, only Ring 0.",
+      ],
+    ],
+  }}
+/>
+
+In MUPIX these flags are defined in `arch/i386/include/arch/paging.h`:
+
+```c
+#define PAGE_PRESENT 0x1
+#define PAGE_RW      0x2
+#define PAGE_USER    0x4
+```
+
+## What paging_init() Does
+
+`paging_init()` in `arch/i386/kernel/paging.c` runs before the heap or PMM exist — it
+uses a simple **placement allocator** (`kmalloc_low_level`) that bumps a pointer forward
+through the memory right after the kernel image.
+
+It does four things in order:
+
+### 1. Advance Past Multiboot Structures
+
+GRUB places several data structures in low memory — the Multiboot info struct, the command
+line string, module descriptors, the memory map. If the kernel overwrites any of these
+before reading them, it gets corrupted data. `paging_init` scans each structure and
+advances `placement_address` past the highest one:
+
+```c
+if (mbi->flags & (1 << 3)) {
+    multiboot_module_t *mods = (multiboot_module_t *)mbi->mods_addr;
+    for (uint32_t i = 0; i < mbi->mods_count; i++) {
+        if (mods[i].mod_end > placement_address)
+            placement_address = mods[i].mod_end;
+    }
+}
+```
+
+After scanning, `placement_address` is rounded up to the next 4 KB boundary so that every
+allocation is page-aligned.
+
+### 2. Discover How Much RAM Exists
+
+The kernel asks Multiboot for the memory map (flag bit 6). It walks every entry looking
+for type-1 regions (usable RAM) and records the highest physical address:
+
+```c
+while ((uint32_t)mmap < mmap_end) {
+    if (mmap->type == 1) {
+        uint64_t end_addr = mmap->addr + mmap->len;
+        if (end_addr > 0xFFFFFFFFULL)
+            end_addr = 0xFFFFFFFFULL;
+        if ((uint32_t)end_addr > max_addr)
+            max_addr = (uint32_t)end_addr;
+    }
+    mmap = (mmap_entry_t *)((uint32_t)mmap + mmap->size + sizeof(mmap->size));
+}
+```
+
+`max_addr` ends up being the top of physical RAM — for example, `0x8000000` for a 128 MB
+machine. The kernel defaults to 128 MB if nothing is reported, and always maps at least
+4 MB past `placement_address` so the heap has room.
+
+### 3. Build the Page Directory and Page Tables
+
+Now the kernel knows how much memory to cover. It calculates how many 4 MB chunks need
+a page table, then allocates them one by one using the placement allocator:
+
+```c
+uint32_t *dir = (uint32_t *)kmalloc_low_level(4096, 1); // aligned
+
+for (uint32_t i = 0; i < 1024; i++) {
+    if (i < tables_needed) {
+        uint32_t *table = (uint32_t *)kmalloc_low_level(4096, 1);
+
+        for (uint32_t j = 0; j < 1024; j++) {
+            uint32_t phys_addr = (i * 0x400000) + (j * 0x1000);
+            table[j] = phys_addr | 3;  // Present + RW
+        }
+
+        dir[i] = ((uint32_t)table) | 3;
+    } else {
+        dir[i] = 0 | 2;  // Not present
+    }
+}
+```
+
+Each page table entry maps a 4 KB page: physical address `i*4MB + j*4KB`, with
+`Present | RW` flags. Every virtual address in the mapped range equals its physical
+address — this is identity mapping.
+
+<Feedback
+  icon
+  variant="info"
+  title="Why not PAGE_USER here?"
+  description="The identity mapping is kernel-only. User pages are mapped later (with PAGE_USER) by map_page() when tasks are created. Setting PAGE_USER on the entire identity map would let user programs read and write all of physical memory — a serious security hole even in an educational kernel."
+/>
+
+### 4. Load CR3 and Enable Paging
+
+With the page directory fully constructed, the kernel loads its address into CR3 and sets
+the paging enable bit (bit 31) in CR0:
+
+```c
+asm volatile("mov %0, %%cr3" : : "r"(dir));
+uint32_t cr0;
+asm volatile("mov %%cr0, %0" : "=r"(cr0));
+cr0 |= 0x80000000;
+asm volatile("mov %0, %%cr0" : : "r"(cr0));
+```
+
+The moment bit 31 of CR0 is set, the CPU switches to translated mode. Every subsequent
+memory access goes through the page tables. Because MUPIX uses identity mapping, all
+existing pointers — including the instruction pointer — remain valid.
+
+After enabling paging, `placement_end` is recorded:
+
+```c
+placement_end = placement_address;
+```
+
+The PMM uses `placement_end` to know where the kernel and its page tables end, so it
+never hands out those frames to the heap.
+
+## map_page: Mapping Individual Pages
+
+Once paging is active, new virtual-to-physical mappings are created with `map_page()`:
+
+```c
+void map_page(uint32_t vaddr, uint32_t paddr, uint32_t flags)
+{
+    uint32_t pd_idx = vaddr >> 22;
+    uint32_t pt_idx = (vaddr >> 12) & 0x3FF;
+
+    if (!(page_dir[pd_idx] & PAGE_PRESENT)) {
+        uint32_t new_pt = frame_alloc();
+        memset((void *)new_pt, 0, 4096);
+        page_dir[pd_idx] = new_pt | PAGE_PRESENT | PAGE_RW | PAGE_USER;
+    }
+
+    uint32_t *pt = (uint32_t *)(page_dir[pd_idx] & ~0xFFF);
+
+    // Upgrade PDE flags to match requested access
+    page_dir[pd_idx] |= (flags & (PAGE_USER | PAGE_RW));
+
+    pt[pt_idx] = paddr | flags;
+
+    asm volatile("invlpg (%0)" ::"r"(vaddr) : "memory");
+}
+```
+
+A few things to note here:
+
+**Page Directory entry flags must be at least as permissive as Page Table entry flags.**
+The CPU checks _both_ levels. If a Page Table entry has `PAGE_USER` set but the Page
+Directory entry does not, the CPU will still fault. This was a real bug in an earlier
+version of MUPIX — the line `page_dir[pd_idx] |= (flags & (PAGE_USER | PAGE_RW))` is
+the fix.
+
+**`invlpg`** invalidates the TLB (Translation Lookaside Buffer) entry for the given
+address. The CPU caches page table lookups in the TLB; without this instruction, the
+old mapping would still be used until a full TLB flush.
+
+**If no page table exists** for the requested address, `map_page` allocates a new one
+from the PMM via `frame_alloc()`. This is how the mapped address space grows at runtime.
+
+## The Virtual Memory API
+
+`kernel/mm/vm.c` sits above `paging.c` and provides a cleaner interface the rest of
+the kernel uses:
+
+<Table
+  data={{
+    headers: [{ content: "Function" }, { content: "What it does" }],
+    rows: [
+      [
+        "vm_init()",
+        "Verifies kernel_page_dir is set up. Panics if paging_init() was not called first.",
+      ],
+      [
+        "vm_map_page(vaddr, paddr, flags)",
+        "Maps a virtual address. If paddr is 0, allocates a physical frame from the PMM automatically.",
+      ],
+      [
+        "vm_unmap_page(vaddr)",
+        "Clears the page table entry and invalidates the TLB entry.",
+      ],
+      [
+        "vm_get_page_info(vaddr, paddr, flags)",
+        "Returns the physical address and flags for a mapped virtual address. Returns 0 if not mapped.",
+      ],
+      [
+        "vm_handle_fault(regs)",
+        "Called by the interrupt dispatcher on exception 14 (Page Fault).",
+      ],
+    ],
+  }}
+/>
+
+## Page Fault Handling
+
+When the CPU cannot complete a memory access — the page is not present, the access
+violated a permission — it raises **exception 14**, the Page Fault. The faulting virtual
+address is placed in CR2 automatically by the CPU before jumping to the handler.
+
+`vm_handle_fault()` reads CR2 and logs everything useful before the kernel panics:
+
+```c
+void vm_handle_fault(struct regs *r)
+{
+    uint32_t faulting_address;
+    asm volatile("mov %%cr2, %0" : "=r"(faulting_address));
+
+    // Log to serial — VGA may be corrupted at this point
+    tty_puts("\nPAGE FAULT at 0x"); /* hex address */
+    tty_puts(" - EIP: 0x");         /* hex EIP     */
+
+    int present = r->err_code & 0x1;  // Was the page simply not present?
+    int rw      = r->err_code & 0x2;  // Was this a write to a read-only page?
+
+    if (!present) tty_puts("Reason: Not Present\n");
+    if (rw)       tty_puts("Reason: Write access\n");
+
+    panic("PAGE FAULT NOT IMPLEMENTED");
+}
+```
+
+The error code bits tell you why the fault happened:
+
+<Table
+  data={{
+    headers: [
+      { content: "Error code bit" },
+      { content: "Meaning when set" },
+      { content: "Meaning when clear" },
+    ],
+    rows: [
+      [
+        "Bit 0",
+        "Protection violation (page was present but access denied)",
+        "Page was not present at all",
+      ],
+      ["Bit 1", "Fault caused by a write", "Fault caused by a read"],
+      [
+        "Bit 2",
+        "CPU was in Ring 3 when the fault occurred",
+        "CPU was in Ring 0",
+      ],
+    ],
+  }}
+/>
+
+<Feedback
+  icon
+  variant="warning"
+  title="All page faults are currently fatal"
+  description="vm_handle_fault() always ends with panic(). A more complete kernel would use page faults productively — for demand paging (loading pages from disk on first access), copy-on-write (sharing pages between parent and child after fork until one writes), or stack growth. These are natural extensions for MUPIX."
+/>
+
+## The Placement Allocator
+
+Before the heap exists, `paging_init` needs to allocate memory for page tables.
+It uses `kmalloc_low_level` — a trivial bump allocator:
+
+```c
+uint32_t kmalloc_low_level(uint32_t size, int align)
+{
+    if (align && (placement_address & 0xFFF)) {
+        placement_address &= 0xFFFFF000;
+        placement_address += 0x1000;
+    }
+    uint32_t tmp = placement_address;
+    placement_address += size;
+    return tmp;
+}
+```
+
+It advances `placement_address` forward by `size` bytes and returns the old value.
+Alignment rounds up to the next 4 KB boundary when requested. There is no `free` — these
+allocations are permanent kernel structures. Once `paging_init` finishes and records
+`placement_end`, this allocator is never used again.
+
+<Feedback
+  icon
+  variant="info"
+  title="Why not just use kmalloc here?"
+  description="The real heap (kmalloc) depends on the PMM, which depends on paging being active. The placement allocator breaks this chicken-and-egg problem by providing a dumb but functional allocator that needs nothing except a known end-of-kernel address."
+/>
+
+## Memory Layout After paging_init
+
+After `paging_init()` completes, physical memory looks like this:
+
+```
+0x00000000  ┌──────────────────────────────┐
+            │  Reserved / BIOS             │
+0x00100000  ├──────────────────────────────┤  ← 1 MB mark (kernel loaded here)
+            │  Kernel text + data + BSS    │
+            ├──────────────────────────────┤  ← &end (linker symbol)
+            │  MUPIXFS initrd modules      │
+            ├──────────────────────────────┤
+            │  Multiboot info structs      │
+            ├──────────────────────────────┤
+            │  Page Directory              │  ← kmalloc_low_level allocations
+            │  Page Tables (N × 4 KB)      │
+            ├──────────────────────────────┤  ← placement_end
+            │  Free physical RAM           │  ← PMM takes over from here
+            │                              │
+0x08000000  └──────────────────────────────┘  (128 MB default)
+```
+
+Everything below `placement_end` is permanently claimed. The PMM, initialized next,
+builds its free-frame list starting from `placement_end`.
+
+## What Comes Next
+
+With paging active, the kernel has a stable, translated address space. The next two
+layers build on top of it:
+
+<Table
+  data={{
+    headers: [{ content: "Page" }, { content: "What it covers" }],
+    rows: [
+      [
+        "kernel-mm",
+        "PMM (frame allocator), kmalloc heap, and how they use placement_end as their starting point",
+      ],
+      [
+        "multitasking",
+        "How map_page and vm_map_page are used to set up per-task memory when fork and execve run",
+      ],
+    ],
+  }}
+/>
