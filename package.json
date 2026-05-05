@@ -28,6 +28,7 @@
     "@types/node": "^20",
     "@types/react": "19.2.3",
     "@types/react-dom": "19.2.3",
+    "baseline-browser-mapping": "^2.10.27",
     "rimraf": "^6.0.1",
     "typescript": "^5"
   },

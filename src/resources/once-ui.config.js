@@ -1,4 +1,4 @@
-const baseURL = "https://mupix.dev"; // update when you have a domain
+const baseURL = "https://mupix-docs.vercel.app/";
 
 const routes = {
   "/changelog": true,
@@ -129,7 +129,7 @@ const social = [
   {
     name: "GitHub",
     icon: "github",
-    link: "https://github.com/atailh4n/mupix",
+    link: "https://github.com/atailh4n/mupix-kernel",
   },
 ];
 

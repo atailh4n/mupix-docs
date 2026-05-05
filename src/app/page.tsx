@@ -17,6 +17,7 @@ import {
 import { baseURL, meta, schema, changelog, roadmap, routes } from "@/resources";
 import { formatDate } from "./utils/formatDate";
 import { PageList } from "@/product/PageList";
+import Image from "next/image";
 
 export async function generateMetadata() {
   return Meta.generate({
@@ -88,7 +89,7 @@ export default function Home() {
               paddingRight="16"
               paddingY="4"
               border="neutral-alpha-medium"
-              href="/get-started"
+              href="/introduction"
               vertical="center"
               marginBottom="12"
             >
@@ -108,6 +109,12 @@ export default function Home() {
             >
               An educational kernel that is documented within it's materials.
             </Text>
+            <Image
+              src="/images/mupix_screenshoot.png"
+              alt={"Screenshoot of MUPIX"}
+              width={640}
+              height={360}
+            />
             <Button
               data-border="rounded"
               size="s"
