@@ -1,0 +1,38 @@
+---
+title: MUPIX
+description: Learn how MUPIX, an educational microkernel, documented from boot to shell.
+template: splash
+hero:
+  title: MUPIX
+  tagline: An educational microkernel for x86 (i386), documented from boot to shell.
+  image:
+    file: ../../assets/mupix-logo.svg
+  actions:
+    - text: Get started
+      link: /get-started/
+      icon: right-arrow
+    - text: Introduction
+      link: /introduction/
+      variant: minimal
+    - text: GitHub
+      link: https://github.com/atailh4n/mupix
+      icon: github
+      variant: minimal
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
+MUPIX is a small, readable kernel project built to make kernel internals easier
+to understand. Explore the boot process, memory management, scheduling, system calls,
+filesystems, and user space.
+
+## Explore the docs
+
+<CardGrid>
+	<Card title="Introduction" icon="open-book" href="/introduction/">
+		Get an overview of MUPIX and the concepts covered in these docs.
+	</Card>
+	<Card title="Get Started" icon="rocket" href="/get-started/">
+		Build the kernel and boot it in QEMU.
+	</Card>
+</CardGrid>

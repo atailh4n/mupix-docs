@@ -1,0 +1,253 @@
+---
+title: "VFS, Objects and File Descriptors"
+description: "How MUPIX's Unix-style virtual filesystem switch mounts filesystems, resolves paths and manages inodes, and how NT-style objects turn open files into generation-checked descriptor handles."
+---
+
+import Table from '../../../components/DocTable.astro';
+import Feedback from '../../../components/DocFeedback.astro';
+import Accordion from '../../../components/DocAccordion.astro';
+
+Below the syscall table and above the individual filesystem drivers sits the layer that
+gives MUPIX a uniform file interface: a Unix-style **VFS** (virtual filesystem switch) and,
+underneath the descriptor API, an NT-style **object manager**. This page explains both,
+plus the file-descriptor layer that connects them.
+
+## The VFS: One Namespace, Many Filesystems
+
+A filesystem registers a `vfs_fs_type_t`. Mounting it creates a `vfs_super_t` (one
+mounted instance) whose root is a `vfs_inode_t`. Inodes carry a small generic header
+(type, size, mode, link count, reference count) plus filesystem-private data and a table of
+inode operations.
+
+```c
+// kernel/include/kernel/vfs.h
+typedef struct vfs_inode {
+    uint32_t ino;
+    vfs_node_type_t type;      // VFS_FILE or VFS_DIR
+    uint32_t size;
+    uint32_t mode;
+    uint32_t nlink;
+    uint32_t refcount;
+    struct vfs_super *sb;
+    const vfs_inode_ops_t *ops;
+    void *data;                // owned by the filesystem
+} vfs_inode_t;
+
+typedef struct vfs_super {
+    const struct vfs_fs_type *type;
+    block_device_t *dev;
+    vfs_inode_t *root;
+    const vfs_super_ops_t *ops;
+    void *data;
+    struct vfs_super *next;
+    char mount_path[VFS_PATH_MAX];
+    uint32_t open_files;
+} vfs_super_t;
+
+typedef struct vfs_file {
+    vfs_inode_t *inode;
+    uint32_t pos;              // read offset
+    uint32_t flags;
+} vfs_file_t;
+```
+
+Inode operations are `lookup`, `readdir`, `read`, `write`, `stat`, plus `create`, `unlink`
+and `mkdir` hooks that exist in the interface but are `NULL` in every current filesystem.
+
+<Feedback
+  icon
+  variant="info"
+  title="The ownership rule"
+  description="vfs.c allocates exactly two things: a superblock at mount time and a vfs_file at open time. Filesystems allocate their own inode structs. When an inode's refcount hits zero the VFS calls sb->ops->destroy_inode(inode) so the filesystem can release inode->data, and then frees the inode struct. A filesystem must not free the inode struct itself."
+/>
+
+### Mounting
+
+`vfs_mount(path, type, dev)` normalizes the path and enforces the namespace rules:
+
+- `/` must be the first mount.
+- A duplicate mount path is rejected.
+- For any other path, the parent directory must exist in an already-mounted filesystem.
+- The final component **may not exist** yet: directories cannot be created in the root filesystem, so a mount point is allowed to be absent. `vfs_lookup()` checks mounted paths before asking the parent filesystem for a component, which is why `/disk` resolves even when the initrd has no `disk` entry.
+
+At boot, `kernel/main.c` does:
+
+```c
+vfs_init();
+
+rc = vfs_mount("/", &mupixfs_fs_type, NULL);     // initrd
+...
+disk = block_first();
+rc = vfs_mount("/disk", &fat32_fs_type, disk);   // first ATA disk, if FAT32
+```
+
+Exactly one line is printed per mount point, and the boot disk is mounted only here (there is no second standalone FAT32 probe).
+
+### Path Resolution
+
+Paths are absolute, `/`-separated, and normalized **lexically** before the walk:
+
+- repeated `/` and a trailing `/` collapse;
+- `.` is skipped;
+- `..` pops a component and never goes above `/`.
+
+Components are at most `VFS_NAME_MAX` (255) bytes, the whole path is shorter than
+`VFS_PATH_MAX` (1024), and at most `VFS_MAX_DEPTH` (32) components are allowed. There are
+no symlinks, so lexical resolution is exact. Because `..` is resolved before the walk,
+`..` at a mount root returns to the mount point's parent, not to the mounted filesystem's
+internal parent.
+
+`vfs_lookup()` walks from the `/` mount, switching to a mounted filesystem whenever the
+accumulated path equals a mount path. It returns a **referenced** inode; callers release it
+with `vfs_inode_dereference()`.
+
+### Open Files and Directories
+
+`vfs_open()` resolves a path and allocates a `vfs_file_t` with `pos = 0`. A directory opens
+as a file too, which is what makes `readdir` possible.
+
+- `vfs_read()` rejects directories, requires the file to have been opened readable, and
+  advances `pos` by the bytes returned.
+- `vfs_write()` is the mirror image; it returns `VFS_ERR_READ_ONLY` when the inode has no
+  write operation.
+- `vfs_readdir()` reads entry `file->pos` and advances it by one; it returns
+  `VFS_ERR_NOT_FOUND` at the end.
+- `vfs_stat()` asks the inode's `stat` operation, or falls back to the generic fields.
+
+Unmount is refused (`VFS_ERR_BUSY`) while any file is open or the root inode is still
+referenced elsewhere.
+
+### Status Codes
+
+Errors are negative: `VFS_ERR_INVALID`, `NOT_FOUND`, `NOT_DIR`, `IS_DIR`, `NO_MOUNT`,
+`EXISTS`, `BUSY`, `NO_MEMORY`, `IO`, `NAME`, `TOO_DEEP`, `READ_ONLY`, `NOT_EMPTY` (the last
+two reserved for the write phase).
+
+## The Object Manager
+
+`kernel/object/object.c` implements an NT-inspired object manager. It is independent of the
+VFS: the VFS names files, the object manager names kernel objects and hands out handles.
+
+An object is a header followed by a type-specific body in one `kmalloc` block:
+
+```c
+struct object_header {
+    object_type_t *type;
+    uint32_t ref_count;
+    uint32_t handle_count;            // informational
+    object_name_entry_t *name_entry;  // NULL if unnamed
+    object_security_t security;       // owner_id + mode access mask
+};
+```
+
+Types provide two methods: `parse` (continue a path lookup below this object) and
+`destroy` (release the body at refcount zero). The built-in directory type implements both;
+a `vfs_file` object has `parse = NULL` and a destroy callback that closes its `vfs_file_t`.
+
+Key properties:
+
+- **Names are weak references.** Naming an object does not raise its refcount, and destroying the object unlinks its name. Handles keep objects alive, names do not.
+- **One name per object** in this version; hard links are a later extension.
+- **Handles are generation-checked.** A handle is `(generation << 16) | slot`:
+
+```c
+#define OBJECT_HANDLE_INDEX(h)      ((uint32_t)(h) & 0xFFFFu)
+#define OBJECT_HANDLE_GENERATION(h) ((uint32_t)(h) >> 16)
+```
+
+  A handle resolves only while both the slot and its generation match, so a stale handle never reaches a reused slot. The generation is 16 bits and wraps after 65535 reuses; widening handles is a later extension.
+
+- **Access is decided once, at open.** Owners get `OBJECT_ACCESS_ALL`; everyone else gets `security.mode`. Later checks only compare the requested mask against the granted mask stored in the slot.
+- **The handle table has 64 slots**, and slot 0 is never allocated.
+
+`object_open()` resolves a path from a root directory and installs a handle;
+`object_from_handle()` resolves a handle to a borrowed object with an access check;
+`object_close()` clears the slot, bumps its generation and drops one reference.
+`object_handle_table_duplicate()` copies every handle into a new table with a new
+reference per object (used by fork).
+
+## File Descriptors: Object Handles over VFS Files
+
+`kernel/fs/fd.c` connects the two layers. Every open descriptor owns exactly one
+`vfs_file` object whose body holds a `vfs_file_t`:
+
+```c
+typedef struct vfs_file_body {
+    vfs_file_t *file;
+} vfs_file_body_t;
+
+static object_type_t vfs_file_object_type = {
+    .name = "vfs_file",
+    .parse = NULL,          // a file cannot contain a path
+    .destroy = vfs_file_destroy,   // closes the vfs_file exactly once
+};
+```
+
+- `fd_open()` resolves the path with `vfs_open()`, creates the object, chooses handle
+  access (read, plus write if the file was opened writable), and inserts it into the
+  current task's table. It returns the handle value as an `int`.
+- `fd_read()`/`fd_write()` resolve the fd with the required access, check the object type,
+  and call the VFS.
+- `fd_close()` type-checks the handle before closing it, so a non-file handle is never
+  consumed.
+- `fd_readdir()` and `fd_stat_path()` expose directory iteration and path-based stat
+  (`sys_stat` names a path, so there is no fd-based stat).
+
+**Sharing:** the object, not the slot, is the unit of sharing. Fork duplicates the handle
+into a new table: a fresh slot holding one more reference to the *same* object. Parent and
+child therefore share the same `vfs_file_t` and read offset, exactly like POSIX
+fork/dup inheritance, while closing one side only drops its own handle. The destroy
+callback closes the file when the last handle goes away (or when the table is destroyed at
+reap).
+
+**Descriptor values are not sequential.** Because the generation lives in the high 16 bits,
+a descriptor might be `0x00010003`. User space must treat it as opaque: test `fd < 0` and
+pass it back unchanged. Fds 1 and 2 are not handles at all; the write syscall treats them
+as console special cases.
+
+## Limits
+
+<Table
+  data={{
+    headers: [{ content: "Limit" }, { content: "Why" }],
+    rows: [
+      [
+        "Permissions are stored, not enforced",
+        "mode exists on every inode but tasks carry no uid/gid yet",
+      ],
+      [
+        "Read-only namespace",
+        "create/unlink/mkdir are NULL hooks; MUPIXFS and FAT32 cannot be modified",
+      ],
+      [
+        "Mount point may not exist",
+        "A deliberate allowance because the root filesystem cannot create directories",
+      ],
+      [
+        "One name per object",
+        "The object header holds a single name entry; hard links are not implemented",
+      ],
+      [
+        "16-bit handle generation",
+        "At generation 0x8000 (32767 reuses of a slot) the int cast turns negative; it wraps to 1 after 65535",
+      ],
+      [
+        "64 handles per process",
+        "OBJECT_HANDLE_TABLE_CAPACITY is fixed",
+      ],
+    ],
+  }}
+/>
+
+## What Comes Next
+
+<Table
+  data={{
+    headers: [{ content: "Page" }, { content: "What it covers" }],
+    rows: [
+      ["filesystem", "The MUPIXFS initrd format that backs /"],
+      ["fat32", "The block layer, ATA driver and the FAT32 filesystem that backs /disk"],
+      ["syscalls", "The user-visible open/read/write/close/readdir/stat interface"],
+    ],
+  }}
+/>

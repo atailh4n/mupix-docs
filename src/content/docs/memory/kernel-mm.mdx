@@ -1,0 +1,413 @@
+---
+title: "Kernel Memory Management"
+description: "How MUPIX tracks 4 KiB physical frames with an honest bitmap across the 1 GiB direct-map window, and how the kmalloc heap is carved from a contiguous PMM span."
+---
+
+import Table from '../../../components/DocTable.astro';
+import Feedback from '../../../components/DocFeedback.astro';
+import Accordion from '../../../components/DocAccordion.astro';
+
+After paging is enabled, the kernel has a working address space — but it still has no way
+to ask "give me some memory." That is the job of the memory management subsystem. MUPIX
+splits this into two layers that build on each other:
+
+- **PMM (Physical Memory Manager)** — tracks which 4 KiB frames of physical RAM are free,
+  with one bit per frame and an accurate account of what is reserved.
+- **kmalloc heap** — sits on top of the PMM and provides variable-size allocations to the
+  rest of the kernel.
+
+Understanding both layers means understanding every `kmalloc()` call in the kernel: where
+the memory actually comes from, how it is tracked, and what happens when it runs out.
+
+## The Problem: What Does "Free Memory" Mean?
+
+When the kernel boots it does not automatically know which parts of physical RAM it can
+use. Some regions are reserved by the firmware, some hold the kernel or the initrd, and
+some are holes the Multiboot map does not describe at all. Using any of those for heap
+allocations would corrupt the system silently.
+
+The Multiboot memory map gives the kernel a list of physical regions and their types.
+The PMM's job is to turn that list into a bitmap where a bit is set for every frame that
+must not be handed out, and clear only for frames that are genuinely usable and reachable.
+
+```
+Physical RAM (i386)
+┌────────────────────────────────┐ 0x00000000
+│  conventional RAM              │  ← usable, except the first 4 KiB guard
+│  EBDA / BIOS / VGA / ROM holes  │  ← reserved from non-usable mmap entries + gaps
+├────────────────────────────────┤ 0x00100000 (1 MB)
+│  Kernel image                  │  ← reserved [__kernel_start, __kernel_end)
+│  Multiboot structs, initrd     │  ← reserved ranges reported by multiboot.c
+│  Page tables, heap, ...        │  ← allocated from the bitmap at runtime
+├────────────────────────────────┤
+│  Free physical RAM             │  ← bitmap bit clear
+│  ...                           │
+└────────────────────────────────┘ 0x40000000 (1 GiB)  ← DIRECT_MAP_LIMIT
+│  Usable RAM above the window   │  ← NOT managed; reported as unmanaged_bytes
+└────────────────────────────────┘ top of installed RAM
+```
+
+## The PMM: Physical Memory Manager
+
+The PMM lives in `kernel/mm/pmm.c`; its interface is `kernel/include/kernel/pmm.h`.
+The core is a bitmap:
+
+```c
+#define PMM_FRAME_SIZE     4096
+#define PMM_POOL_SIZE      64
+#define PMM_MAX_REGIONS    32
+#define PMM_MAX_RESERVED   64
+/* Covers the whole 1 GiB direct-map window (1 bit per 4 KiB frame). */
+#define PMM_BOOTSTRAP_SIZE (1024 * 32)
+
+static uint8_t bootstrap_bitmap[PMM_BOOTSTRAP_SIZE];  // 32 KiB in .bss
+static uint8_t *bitmap = bootstrap_bitmap;
+static size_t   bitmap_length;   // bytes actually used
+static size_t   total_pages;     // frames managed
+static phys_addr_t max_phys_addr;
+static phys_addr_t unmanaged_bytes;
+```
+
+A set bit means **used/reserved**; a clear bit means **free/allocatable**. Because the
+bitmap is a static array in `.bss` inside the kernel image (which is itself reserved), it
+never needs a frame of its own. 32 KiB is exactly enough for `2^30 / 4096 / 8` bits, so the
+whole direct-map window is covered and the bitmap never has to be relocated.
+
+### pmm_init: Building an Honest Bitmap
+
+`pmm_init()` receives a `boot_memmap_t` built by the Multiboot layer in
+`arch_init()`. It does the following in order:
+
+**1. Find the managed top and clamp it to the direct map.**
+
+```c
+max_phys_addr = k_end;   // never below the kernel
+for (each usable region)
+    if (region->end > max_phys_addr)
+        max_phys_addr = region->end;
+
+if (max_phys_addr > DIRECT_MAP_LIMIT) {
+    unmanaged_bytes = max_phys_addr - DIRECT_MAP_LIMIT;
+    max_phys_addr = DIRECT_MAP_LIMIT;
+}
+```
+
+The kernel can only dereference physical memory through the direct map, which covers the
+first GiB. Anything above it is deliberately **not managed**: handing out such a frame
+would fault on first use. The amount is printed at boot and shown by `meminfo`.
+
+**2. Size the bitmap.**
+
+```c
+total_pages   = (max_phys_addr + 0xFFF) / PMM_FRAME_SIZE;
+bitmap_length = (total_pages + 7) / 8;
+if (bitmap_length > PMM_BOOTSTRAP_SIZE)
+    panic("PMM: bootstrap bitmap too small for physical memory");
+```
+
+**3. Reserve everything that must never be handed out.** Each reservation goes through
+`reserve_range()`, which both marks the bitmap and appends to a reservation log used by an
+optional boot-time self-check:
+
+```c
+reserve_range(k_start, k_start + kernel_size);   // kernel image
+reserve_range(0x0, PMM_FRAME_SIZE);              // null-pointer guard
+
+for (each non-usable mmap entry)
+    reserve_range(entry->start, entry->end);
+
+reserve_gaps(regions, region_count, max_phys_addr); // undescribed holes
+
+for (each bootloader-owned range)                    // MBI, cmdline, mmap,
+    reserve_range(range->start, range->end);         // modules, symbols
+```
+
+The old blanket reservation of the whole low 1 MiB is gone: conventional RAM below
+`0x9FC00` is genuinely usable. The EBDA/BIOS ranges come from the memory map, and the
+VGA/ROM hole comes from the gap pass.
+
+<Accordion title="Why reserve mmap gaps?">
+
+The Multiboot map is not required to be sorted or non-overlapping, and firmware may omit a
+range entirely instead of marking it reserved (SeaBIOS removes `0xA0000-0xF0000`, and QEMU
+does not describe the PCI MMIO window). "Absent from the map" must therefore mean "not
+allocatable", never "free". `reserve_gaps()` builds the sorted, merged union of every entry
+(usable and non-usable alike) and reserves its complement.
+
+</Accordion>
+
+**4. Pre-allocate the early frame pool.** The first 64 free frames are pulled from the
+bitmap and kept in `pool[]`. `pmm_alloc()` serves from this pool first, so page-table
+allocations during early boot succeed without touching the heap:
+
+```c
+for (int i = 0; i < PMM_POOL_SIZE; i++)
+    pool[i] = bitmap_alloc_frame();
+pool_index = PMM_POOL_SIZE;
+```
+
+### Allocation and Freeing
+
+Allocation is a linear scan for the first clear bit, which is then set:
+
+```c
+phys_addr_t pmm_alloc(void)
+{
+    if (pool_index > 0) {
+        pool_index--;
+        return pool[pool_index];
+    }
+    return bitmap_alloc_frame();   // first clear bit, or panic
+}
+```
+
+Unlike older versions of MUPIX, frames really can be returned:
+
+```c
+void pmm_free(phys_addr_t frame)
+{
+    // ... bounds check ...
+    if (!(bitmap[byte] & bit)) {
+        console_puts("DOUBLE FREE at frame: ...");
+        panic("PMM: Double free detected");
+    }
+    bitmap[byte] &= ~bit;
+}
+```
+
+There is also `pmm_alloc_contiguous(num_frames, &out)`, a first-fit scan for a run of
+clear bits. The heap uses it to get one physically contiguous span.
+
+### Accounting
+
+Because `total_pages` is derived from the managed top and `free_frames` is counted from
+the live bitmap, reserved frames are never reported as available:
+
+```c
+pmm_stats_t pmm_get_stats(void);   // total_frames, used_frames, free_frames, unmanaged_bytes
+size_t pmm_total_frames(void);
+size_t pmm_free_frames(void);
+phys_addr_t pmm_max_phys(void);
+```
+
+`sys_meminfo` prints exactly these numbers, including the unmanaged tail above 1 GiB when
+one exists.
+
+## The Heap: kmalloc
+
+`kernel/mm/kmalloc.c` implements a **first-fit linked-list allocator**. Every block of
+memory in the heap — free or allocated — carries a small header:
+
+```c
+typedef struct kmalloc_block {
+    size_t              size;    // usable bytes after this header
+    int                 is_free; // 1 = available, 0 = in use
+    struct kmalloc_block *next;  // next block in the list
+} kmalloc_block_t;
+```
+
+The heap is a singly-linked list of these blocks, laid out contiguously in physical
+memory (reached through the direct map):
+
+```
+┌─────────────┬──────────────────┬─────────────┬──────────────────┐
+│  Header     │   User data      │  Header     │   User data      │
+│  size=1024  │   (1024 bytes)   │  size=256   │   (256 bytes)    │
+│  is_free=0  │                  │  is_free=1  │                  │
+│  next=──────┼──────────────────┘             │   ...            │
+└─────────────┘        └───────────────────────┘
+```
+
+`kmalloc()` returns a pointer to the **user data area** — the bytes immediately after the
+header. `kfree()` walks back `sizeof(kmalloc_block_t)` bytes to find the header.
+
+### kmalloc_init: One Contiguous Span
+
+`arch_init()` calls `kmalloc_init(KMALLOC_DEFAULT_SIZE)` with a 4 MiB default:
+
+```c
+#define KMALLOC_DEFAULT_SIZE (4 * 1024 * 1024)
+
+void kmalloc_init(size_t heap_size)
+{
+    size_t num_frames = (heap_size + PMM_FRAME_SIZE - 1) / PMM_FRAME_SIZE;
+    phys_addr_t heap_phys;
+
+    if (!pmm_alloc_contiguous(num_frames, &heap_phys))
+        panic("kmalloc: not enough contiguous physical memory for heap");
+
+    /* The heap is a physical span from the PMM: reach it via the direct map. */
+    kmalloc_block_t *block = (kmalloc_block_t *)phys_to_virt(heap_phys);
+    block->size    = (num_frames * PMM_FRAME_SIZE) - sizeof(kmalloc_block_t);
+    block->is_free = 1;
+    block->next    = NULL;
+
+    heap_start = block;
+    heap_initialized = 1;
+}
+```
+
+There is no separate static-heap region and no region list: the heap is exactly the frames
+the PMM handed over, addressed through `0xC0000000 + phys`.
+
+### kmalloc: First-Fit Allocation
+
+```c
+void *kmalloc(size_t size)
+{
+    size = (size + 3) & ~3;   // align to 4 bytes
+
+    kmalloc_block_t *curr = heap_start;
+    while (curr) {
+        if (curr->is_free && curr->size >= size) {
+            // Split if the block is significantly larger than needed
+            if (curr->size > size + sizeof(kmalloc_block_t) + 8) {
+                kmalloc_block_t *new_block =
+                    (kmalloc_block_t *)((uint32_t)curr + sizeof(kmalloc_block_t) + size);
+                new_block->size    = curr->size - size - sizeof(kmalloc_block_t);
+                new_block->is_free = 1;
+                new_block->next    = curr->next;
+
+                curr->size = size;
+                curr->next = new_block;
+            }
+            curr->is_free = 0;
+            return (void *)((uint32_t)curr + sizeof(kmalloc_block_t));
+        }
+        curr = curr->next;
+    }
+    panic("KMALLOC: Heap exhausted (Out of Memory)");
+}
+```
+
+Two details matter:
+
+**4-byte alignment.** `(size + 3) & ~3` rounds the request up to a multiple of 4. All
+kernel allocations are therefore 4-byte aligned at minimum.
+
+**Block splitting.** If a large free block is found but only a small allocation is needed,
+the allocator splits it: the requested bytes become the allocated block and the remainder
+becomes a new free block. The threshold `sizeof(kmalloc_block_t) + 8` avoids creating a
+fragment too small to ever be useful.
+
+### kfree: Deallocation and Coalescing
+
+`kfree()` marks the block free and then walks the whole list merging adjacent free blocks:
+
+```c
+void kfree(void *ptr)
+{
+    kmalloc_block_t *block = (kmalloc_block_t *)((uint32_t)ptr - sizeof(kmalloc_block_t));
+    block->is_free = 1;
+
+    kmalloc_block_t *curr = heap_start;
+    while (curr && curr->next) {
+        if (curr->is_free && curr->next->is_free) {
+            if ((uint32_t)curr + sizeof(kmalloc_block_t) + curr->size
+                == (uint32_t)curr->next) {
+                curr->size += sizeof(kmalloc_block_t) + curr->next->size;
+                curr->next  = curr->next->next;
+                continue;   // check the new next without advancing
+            }
+        }
+        curr = curr->next;
+    }
+}
+```
+
+**Coalescing** merges adjacent free blocks. Without it, repeated allocate-and-free cycles
+fragment the heap into many small blocks that individually cannot satisfy large requests
+even though their total size would be enough:
+
+```
+Before kfree(B):
+[A: used 64B] [B: used 128B] [C: free 256B] [D: used 32B]
+
+After kfree(B), before coalescing:
+[A: used 64B] [B: free 128B] [C: free 256B] [D: used 32B]
+
+After coalescing B and C:
+[A: used 64B] [BC: free 384B] [D: used 32B]
+```
+
+The adjacency check `curr + header + curr->size == curr->next` verifies the blocks are
+physically adjacent, not merely consecutive in the list.
+
+<Feedback
+  icon
+  variant="info"
+  title="One-pass vs. boundary-tag coalescing"
+  description="MUPIX uses one-pass coalescing: a single walk after every free. A more advanced technique is boundary-tag (Knuth) coalescing, where each block also has a footer, allowing O(1) merging with both neighbours. For an educational kernel with a fixed-size heap, one-pass is simpler and sufficient."
+/>
+
+## How the Layers Fit Together
+
+```
+arch_init()
+  ├─ multiboot_build_memmap(mb_info, ...)   [multiboot.c]
+  │    └─ regions[] + reserved[] → boot_memmap_t
+  ├─ pmm_init(&memmap)                      [pmm.c]
+  │    ├─ clamp managed top to DIRECT_MAP_LIMIT
+  │    ├─ reserve kernel, guard, non-usable entries, gaps, bootloader ranges
+  │    └─ pre-allocate the 64-frame pool
+  ├─ paging_init(&memmap)                   [arch/i386/kernel/paging.c]
+  │    └─ builds the direct map, allocating page tables via pmm_alloc()
+  ├─ vm_init()
+  └─ kmalloc_init(4 MiB)                    [kmalloc.c]
+       └─ pmm_alloc_contiguous() → one free block at phys_to_virt(heap)
+
+Later, anywhere in kernel:
+  kmalloc(size)  →  first-fit search → split if needed → return pointer
+  kfree(ptr)     →  mark free → coalesce adjacent blocks
+```
+
+## What Is Not Implemented Yet
+
+<Table
+  data={{
+    headers: [{ content: "Feature" }, { content: "Status" }],
+    rows: [
+      [
+        "Growing the heap",
+        "Not supported — kmalloc panics when the 4 MiB span is exhausted instead of asking the PMM for more",
+      ],
+      [
+        "Large allocation support (> single contiguous run)",
+        "Not supported — the heap needs one physically contiguous span",
+      ],
+      [
+        "kmalloc alignment guarantees > 4 bytes",
+        "Not supported — needed for DMA buffers",
+      ],
+      [
+        "Heap integrity checking / canaries",
+        "Not present — heap corruption is silent",
+      ],
+      [
+        "Managing RAM above 1 GiB",
+        "Not supported on i386 — outside the direct-map window; reported as unmanaged_bytes",
+      ],
+    ],
+  }}
+/>
+
+## What Comes Next
+
+With a working heap, the kernel can allocate the data structures it needs to manage
+processes. The next two documents cover exactly that:
+
+<Table
+  data={{
+    headers: [{ content: "Page" }, { content: "What it covers" }],
+    rows: [
+      [
+        "multitasking",
+        "How task descriptors are allocated, how context switching works, and how fork/exec/reap use the allocator and paging",
+      ],
+      [
+        "syscalls",
+        "How user programs request kernel services, including open/read/write which allocate objects on the heap",
+      ],
+    ],
+  }}
+/>

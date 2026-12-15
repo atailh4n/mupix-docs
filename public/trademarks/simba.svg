@@ -1,0 +1,40 @@
+<svg width="512" height="512" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g filter="url(#filter0_i_69_4)">
+<path d="M176 286H336L359 350L309 397L256 439L203 397L153 350L176 286Z" fill="#18181B"/>
+<path d="M193 294H319L336 350L256 439L176 350L193 294Z" fill="#F8FAFC"/>
+<path d="M193 294L220 336L256 439L176 350L193 294Z" fill="#E2E8F0"/>
+<path d="M319 294L336 350L256 439L292 336L319 294Z" fill="#E2E8F0"/>
+<path d="M128 73L205 132L256 122L307 132L384 73L380 213L391 263L349 309L306 328L256 316L206 328L163 309L121 263L132 213L128 73Z" fill="#18181B"/>
+<path d="M143 100L191 140L148 188L143 100Z" fill="#27272A"/>
+<path d="M369 100L321 140L364 188L369 100Z" fill="#27272A"/>
+<path d="M205 132L256 122L307 132L335 185L286 200L256 177L226 200L177 185L205 132Z" fill="#27272A"/>
+<path d="M132 213L163 239L203 249L185 282L206 328L163 309L121 263L132 213Z" fill="#27272A"/>
+<path d="M380 213L349 239L309 249L327 282L306 328L349 309L391 263L380 213Z" fill="#27272A"/>
+<path d="M162 210L220 219L231 235L199 242L177 231L162 210Z" fill="#10B981"/>
+<path d="M350 210L292 219L281 235L313 242L335 231L350 210Z" fill="#10B981"/>
+<path d="M201 216L206 220L205 236L202 239L200 233L201 216Z" fill="black"/>
+<path d="M311 216L306 220L307 236L310 239L312 233L311 216Z" fill="black"/>
+<path d="M256 177L284 255L305 248L327 279L306 306L256 329L206 306L185 279L207 248L228 255L256 177Z" fill="#F8FAFC"/>
+<path d="M185 279L217 295L256 308L295 295L327 279L306 306L256 329L206 306L185 279Z" fill="#E2E8F0"/>
+<path d="M243 257H269L256 270L243 257Z" fill="#F472B6"/>
+<path d="M254.5 269H257.5V281L269 286L277 282L279 284L269 289L256 284L243 289L233 284L235 282L243 286L254.5 281V269Z" fill="#18181B"/>
+<path d="M208 269L74 247" stroke-width="1.5" stroke="#F8FAFC"/>
+<path d="M205 278L67 280" stroke-width="1.5" stroke="#F8FAFC"/>
+<path d="M209 287L82 312" stroke-width="1.5" stroke="#F8FAFC"/>
+<path d="M304 269L438 247" stroke-width="1.5" stroke="#F8FAFC"/>
+<path d="M307 278L445 280" stroke-width="1.5" stroke="#F8FAFC"/>
+<path d="M303 287L430 312" stroke-width="1.5" stroke="#F8FAFC"/>
+</g>
+<defs>
+<filter id="filter0_i_69_4" x="0" y="0" width="512" height="516" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+<feFlood flood-opacity="0" result="BackgroundImageFix"/>
+<feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"/>
+<feColorMatrix in="SourceAlpha" type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 127 0" result="hardAlpha"/>
+<feOffset dy="4"/>
+<feGaussianBlur stdDeviation="2"/>
+<feComposite in2="hardAlpha" operator="arithmetic" k2="-1" k3="1"/>
+<feColorMatrix type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0.25 0"/>
+<feBlend mode="normal" in2="shape" result="effect1_innerShadow_69_4"/>
+</filter>
+</defs>
+</svg>

@@ -1,0 +1,504 @@
+---
+title: "Adding a New Architecture"
+description: "How the MUPIX build system is structured to support multiple CPU architectures, the contracts kernel/ expects from arch/, and a step-by-step guide to porting MUPIX to a new target."
+---
+
+import Table from '../../../components/DocTable.astro';
+import Feedback from '../../../components/DocFeedback.astro';
+import Accordion from '../../../components/DocAccordion.astro';
+
+MUPIX is organized as a multi-architecture system. The `kernel/` directory contains code
+that has no CPU-specific assumptions. Everything that touches the hardware directly lives
+under `arch/`. This separation means adding a new CPU target is a matter of filling in the
+`arch/` layer — the kernel core stays untouched.
+
+This document explains how the build system enforces that separation, what the kernel
+layer actually expects from an architecture today, and what you need to implement to bring
+MUPIX up on a new architecture.
+
+## How the Build System Works
+
+The top-level `Makefile` selects an architecture and includes its configuration:
+
+```makefile
+ARCH ?= i386
+BUILD_DIR ?= build
+include arch/$(ARCH)/make.config
+```
+
+`ARCH` defaults to `i386` but can be overridden on the command line:
+
+```bash
+make ARCH=riscv
+make ARCH=arm
+```
+
+Everything the build produces is placed under `build/$(ARCH)/`, so several architectures
+can be built without clobbering each other:
+
+```makefile
+BARCH      = $(BUILD_DIR)/$(ARCH)
+BUILD_OBJS = $(addprefix $(BARCH)/, $(OBJS))
+KERNEL_BIN = $(BARCH)/kernel.bin
+INITRD     = $(BARCH)/mupixfs.img
+```
+
+`make.config` supplies the flags and include path:
+
+<Table
+  data={{
+    headers: [{ content: "Variable" }, { content: "Purpose" }],
+    rows: [
+      [
+        "ARCH_CFLAGS",
+        "Compiler flags specific to this architecture (target, ABI, freestanding)",
+      ],
+      ["ARCH_ASFLAGS", "Assembler flags (output format, target)"],
+      ["ARCH_LDFLAGS", "Linker flags (output format, emulation)"],
+      [
+        "ARCH_OBJS",
+        "List of compiled objects that make up the architecture layer (see the note below)",
+      ],
+      ["ARCH_INCLUDE", "Include path for architecture-specific headers"],
+      [
+        "(implied) linker.ld",
+        "Linker script at arch/ARCH/linker.ld — referenced by LDFLAGS in the Makefile",
+      ],
+    ],
+  }}
+/>
+
+<Feedback
+  icon
+  variant="warning"
+  title="ARCH_OBJS is currently hardcoded in the Makefile"
+  description="The i386 make.config still lists ARCH_OBJS, but the top-level Makefile defines its own ARCH_OBJS list, which wins because it is evaluated after the include. Treat the Makefile as the source of truth and edit it (or fix the override) when adding an architecture."
+/>
+
+The Makefile combines the architecture objects with the architecture-independent kernel
+objects:
+
+```makefile
+OBJS = $(ARCH_OBJS) $(KERNEL_OBJS)
+
+$(KERNEL_BIN): $(BUILD_OBJS) arch/$(ARCH)/linker.ld
+	$(LD) $(LDFLAGS) -o $@ $(BUILD_OBJS)
+```
+
+`KERNEL_OBJS` is the same regardless of architecture — the PMM, kmalloc, VM, scheduler,
+object manager, block layer, console, MUPIXFS, FAT32, VFS, fd layer, ELF loader and the
+kernel-side libc. `ARCH_OBJS` is whatever the architecture needs.
+
+## The i386 Config: A Complete Example
+
+`arch/i386/make.config` is the reference:
+
+```makefile
+ARCH_CFLAGS  = -m32 -mno-sse -mno-sse2 -mno-mmx -fno-stack-protector \
+               -fno-builtin -nostdinc -fno-pie -ffreestanding
+ARCH_ASFLAGS = -f elf32
+ARCH_LDFLAGS = -m elf_i386
+
+ARCH_OBJS = \
+    arch/i386/boot/boot.o          \
+    arch/i386/boot/vectors.o       \
+    arch/i386/boot/syscall_entry.o \
+    arch/i386/boot/switch.o        \
+    arch/i386/kernel/arch_init.o   \
+    arch/i386/kernel/gdt.o         \
+    arch/i386/kernel/idt.o         \
+    arch/i386/kernel/paging.o      \
+    arch/i386/kernel/syscall.o     \
+    arch/i386/kernel/task.o        \
+    arch/i386/drivers/vga.o        \
+    arch/i386/drivers/keyboard.o   \
+    arch/i386/drivers/ata.o        \
+    arch/i386/multiboot/multiboot.o
+
+ARCH_INCLUDE = -Iarch/i386/include
+```
+
+The main Makefile adds `--target=i386-elf` for the kernel and `-m32` for user space. The
+`-mno-sse` family matters: the kernel never initializes SSE, so the compiler must not emit
+SSE instructions. The kernel is compiled with `-fno-pie`, `-ffreestanding` and
+`-nostdinc`, using MUPIX's own `libc/include` headers.
+
+## The ARM and RISC-V Stubs
+
+`arch/arm/make.config` and `arch/riscv/make.config` exist but are empty stubs. No source
+files exist for them. Running `make ARCH=riscv` would compile the `kernel/` layer but
+produce an unlinked binary with no entry point, no memory setup, and no interrupt
+handling. The stub exists to show where the work goes, not to produce a working kernel.
+
+## What You Need to Implement
+
+To bring up MUPIX on a new architecture you need to implement the equivalent of everything
+in `arch/i386/`. At minimum:
+
+<Table
+  data={{
+    headers: [
+      { content: "Component" },
+      { content: "i386 file" },
+      { content: "What it must do" },
+    ],
+    rows: [
+      [
+        "Boot entry",
+        "boot/boot.asm",
+        "Set up a stack, receive the bootloader handoff, install a bootstrap address space, jump to a high-half entry, call arch_init()",
+      ],
+      [
+        "arch_init()",
+        "kernel/arch_init.c",
+        "Initialize hardware, then call kmain()",
+      ],
+      [
+        "Memory map discovery",
+        "multiboot/multiboot.c",
+        "Fill boot_memmap_t: usable/non-usable regions plus bootloader-owned reserved ranges",
+      ],
+      [
+        "Paging / MMU",
+        "kernel/paging.c",
+        "Install the kernel address space, expose map_page(), paging_switch(), per-process directory operations and user-pointer validation",
+      ],
+      [
+        "Address layout",
+        "include/arch/memlayout.h",
+        "Define the kernel virtual base, direct-map base and phys_to_virt/virt_to_phys",
+      ],
+      [
+        "Interrupt handling",
+        "kernel/idt.c + boot/vectors.asm",
+        "Route exceptions and hardware IRQs to C handlers",
+      ],
+      [
+        "Timer",
+        "kernel/idt.c",
+        "Call sched_tick() at a fixed frequency for preemption",
+      ],
+      [
+        "Syscall entry",
+        "boot/syscall_entry.asm + kernel/syscall.c",
+        "Trap from user mode, build struct regs, dispatch through syscall_table[]",
+      ],
+      [
+        "Context switch",
+        "boot/switch.asm",
+        "Save and restore register state — called by sched_schedule()",
+      ],
+      [
+        "Task management",
+        "kernel/task.c",
+        "Implement task_create(), enter_user_mode(), task_fork(), task_execve(), task_exit()",
+      ],
+      [
+        "Console output",
+        "drivers/vga.c",
+        "Back the console_* API so the kernel can print during boot",
+      ],
+      [
+        "Keyboard input",
+        "drivers/keyboard.c",
+        "Feed characters into the console input for sys_read",
+      ],
+      [
+        "Block device (optional)",
+        "drivers/ata.c",
+        "Register a block_device_t so FAT32 can mount a disk",
+      ],
+      [
+        "Linker script",
+        "linker.ld",
+        "Place the kernel at the right virtual and physical address, define __kernel_start/__kernel_end",
+      ],
+    ],
+  }}
+/>
+
+<Feedback
+  icon
+  variant="info"
+  title="The kernel/ layer calls these by name"
+  description="The architecture-independent kernel expects certain symbols to exist. pmm.c reads __kernel_start and __kernel_end and converts them with virt_to_phys(); sched_schedule() calls switch_to_task() and paging_switch(); the ELF loader calls vm_map_page() and requires user mappings below the kernel virtual base. The headers in kernel/include/kernel/ and arch/ARCH/include/arch/ define the contracts."
+/>
+
+## Step-by-Step: Skeleton for a New Architecture
+
+<Accordion title="1. Create the directory structure">
+
+```bash
+mkdir -p arch/myarch/boot
+mkdir -p arch/myarch/kernel
+mkdir -p arch/myarch/drivers
+mkdir -p arch/myarch/include/arch
+```
+
+</Accordion>
+
+<Accordion title="2. Write make.config">
+
+```makefile
+# arch/myarch/make.config
+
+ARCH_CFLAGS  = -ffreestanding -nostdinc -march=myarch
+ARCH_ASFLAGS = -f elfXX         # elf32 or elf64 depending on target
+ARCH_LDFLAGS = -m elfXX_myarch
+
+ARCH_OBJS = \
+    arch/myarch/boot/boot.o        \
+    arch/myarch/kernel/arch_init.o \
+    arch/myarch/kernel/paging.o    \
+    arch/myarch/kernel/idt.o       \
+    arch/myarch/kernel/syscall.o   \
+    arch/myarch/kernel/task.o      \
+    arch/myarch/drivers/console.o
+
+ARCH_INCLUDE = -Iarch/myarch/include
+```
+
+Remember that the top-level Makefile currently overrides `ARCH_OBJS`; add your objects
+there too.
+
+</Accordion>
+
+<Accordion title="3. Write a linker script">
+
+The linker script places the kernel at the correct load address and defines symbols the C
+code depends on. The i386 version links at `0xC0100000` and loads at `0x100000`, with each
+section's physical address computed by subtracting the virtual base:
+
+```ld
+OUTPUT_FORMAT(elf32-i386)
+KERNEL_VIRT_BASE = 0xC0000000;
+KERNEL_PHYS_BASE = 0x100000;
+ENTRY(_start)
+SECTIONS {
+    . = KERNEL_VIRT_BASE + KERNEL_PHYS_BASE;
+    __kernel_start = .;
+    .text   : AT(ADDR(.text) - KERNEL_VIRT_BASE) ALIGN(4K) { KEEP(*(.multiboot)) *(.text*) }
+    .rodata : AT(ADDR(.rodata) - KERNEL_VIRT_BASE) ALIGN(4K) { *(.rodata*) }
+    .data   : AT(ADDR(.data) - KERNEL_VIRT_BASE) ALIGN(4K) { *(.data*) }
+    .bss    : AT(ADDR(.bss) - KERNEL_VIRT_BASE) ALIGN(4K) { *(COMMON) *(.bss*) . = ALIGN(4K); }
+    __kernel_end = .;
+}
+```
+
+Your architecture can link low (identity) instead, but then `phys_to_virt`/`virt_to_phys`
+in `memlayout.h` must still be consistent: the PMM converts kernel symbols with
+`virt_to_phys()` and distributes frames as physical addresses that the rest of the kernel
+dereferences through `phys_to_virt()`.
+
+</Accordion>
+
+<Accordion title="4. Write the boot entry point">
+
+This is the first code that runs. It must:
+
+1. Set up a stack pointer.
+2. Collect bootloader-provided information (memory map, modules).
+3. If the kernel is linked high, install a bootstrap address space and jump to a high-half entry.
+4. Call `arch_init(magic, mb_info_phys)`.
+
+For a higher-half i386-style port the pattern is: build a page directory that identity-maps enough low memory to keep executing and direct-maps the same range at the kernel base, load CR3, set CR0.PG, then far-jump to a virtual address, fix up ESP to its virtual alias, and call into C.
+
+</Accordion>
+
+<Accordion title="5. Implement arch_init()">
+
+`arch_init()` is the C entry point. It must initialize hardware and call `kmain()`. The
+i386 version follows this order, and the comments explain why each step must precede the
+next:
+
+```c
+void arch_init(unsigned int magic, uint32_t mb_info_phys)
+{
+    // 1. GDT + IDT first, then allow interrupts
+    gdt_init();
+    idt_init();
+    asm volatile("sti");
+
+    // 2. Build the memory map from Multiboot data
+    boot_memmap_t memmap;
+    boot_mem_region_t regions[PMM_MAX_REGIONS];
+    pmm_reserved_region_t reserved[PMM_MAX_RESERVED];
+    if (!multiboot_build_memmap(mb_info, regions, PMM_MAX_REGIONS,
+                               reserved, PMM_MAX_RESERVED, &memmap))
+        panic("arch_init: Failed to build memory map");
+
+    // 3. PMM  ->  4. paging (needs frames for page tables)  ->  5. VM check
+    pmm_init(&memmap);
+    paging_init(&memmap);
+    vm_init();
+
+    // 6. Heap, disk, scheduler
+    kmalloc_init(KMALLOC_DEFAULT_SIZE);
+    ata_init();
+    sched_init();
+
+    // 7. Initrd, then hand off
+    mupixfs_init(phys_to_virt(mod->mod_start));
+    kmain();
+}
+```
+
+The constraints are: memory map before PMM, PMM before paging, paging before heap, heap
+before scheduler, scheduler before user tasks.
+
+</Accordion>
+
+<Accordion title="6. Implement the paging contract">
+
+The kernel-independent memory code expects these, declared in `arch/myarch/include/arch/paging.h`:
+
+```c
+extern uint32_t *kernel_page_dir;             // active kernel directory (virtual)
+void map_page(uint32_t vaddr, uint32_t paddr, uint32_t flags); // in the active dir
+phys_addr_t paging_kernel_dir_phys(void);
+phys_addr_t paging_create_user_dir(void);     // private user half, shared kernel half
+phys_addr_t paging_clone_dir(phys_addr_t src); // copy user pages (fork)
+void paging_destroy_dir(phys_addr_t dir);      // free user half + directory
+void paging_switch(phys_addr_t dir);           // the only CR3 writer after init
+bool paging_user_range_ok(uint32_t addr, size_t len, bool write);
+```
+
+`paging_user_range_ok()` is the single authoritative check for pointers that come from
+ring 3; the syscall layer's `copy_from_user`/`copy_to_user` are built on it. If your
+architecture has no MMU, most of these can be stubs, but process isolation and validated
+user pointers will not work.
+
+</Accordion>
+
+<Accordion title="7. Implement the context switch">
+
+`sched_schedule()` calls `switch_to_task(uint32_t *old_esp, uint32_t new_esp)`. This
+function saves the current CPU state onto the old task's stack and restores the new task's
+state. The i386 implementation pushes EBP, EBX, ESI and EDI, stores ESP into `*old_esp`,
+loads `new_esp`, pops the registers and returns. A brand-new task's stack is pre-filled so
+that its first `ret` lands in `task_bootstrap`.
+
+</Accordion>
+
+## The Kernel Side: What It Expects
+
+The kernel-independent layer makes a small number of assumptions about the architecture.
+These are the contracts you must satisfy:
+
+```c
+// arch must provide these symbols / functions:
+
+// Address translation (arch/memlayout.h)
+void *phys_to_virt(phys_addr_t p);
+phys_addr_t virt_to_phys(void *p);
+
+// Kernel image bounds (linker.ld)
+extern uint8_t __kernel_start;
+extern uint8_t __kernel_end;
+
+// Paging (arch/paging.h)
+extern uint32_t *kernel_page_dir;
+void map_page(uint32_t vaddr, uint32_t paddr, uint32_t flags);
+void paging_switch(phys_addr_t dir);
+phys_addr_t paging_create_user_dir(void);
+phys_addr_t paging_clone_dir(phys_addr_t src);
+void paging_destroy_dir(phys_addr_t dir);
+bool paging_user_range_ok(uint32_t addr, size_t len, bool write);
+
+// Ring transitions (arch/gdt.h)
+void tss_set_stack(uint32_t stack_top);
+
+// Console (kernel/console.h)
+void console_init(void);
+void console_putc(char c);
+void console_puts(const char *s);
+void console_put_hex(uint32_t value);
+char console_getc(void);
+
+// Context switch (arch/boot/switch.asm)
+void switch_to_task(uint32_t *old_esp, uint32_t new_esp);
+```
+
+<Feedback
+  icon
+  variant="danger"
+  title="Old names are gone"
+  description="Earlier versions of MUPIX used kprint(), tty_puts(), tty_putc() and a placement_address/placement_end pair. None of these exist any more: output goes through console_*, and the PMM works from boot_memmap_t plus kernel link symbols. Do not port documentation or code that still mentions them."
+/>
+
+If your architecture does not have hardware privilege rings (no Ring 0/3 separation),
+`tss_set_stack()` can be a no-op — but syscall isolation will not work.
+
+## Running the New Architecture
+
+Once your `make.config` and source files are in place:
+
+```bash
+make ARCH=myarch
+```
+
+For QEMU targets:
+
+```bash
+# ARM (virt machine)
+qemu-system-arm -M virt -kernel build/myarch/kernel.bin -serial stdio -display none
+
+# RISC-V (virt machine)
+qemu-system-riscv32 -M virt -kernel build/myarch/kernel.bin -serial stdio -display none
+```
+
+The exact QEMU flags depend on which machine model your linker script and boot code
+target.
+
+<Feedback
+  icon
+  variant="warning"
+  title="User space is architecture-specific too"
+  description="user/user.ld and the USER_CFLAGS / USER_LDFLAGS in the Makefile are hardcoded to i386 (-m32, elf_i386). If you port the kernel to ARM or RISC-V you also need to update the user-space build flags and linker script, and rebuild init and shell for the new target. The libc/ source is written in portable C and should compile cleanly for any target."
+/>
+
+## Summary
+
+<Table
+  data={{
+    headers: [
+      { content: "File / directory" },
+      { content: "Who writes it" },
+      { content: "What it provides" },
+    ],
+    rows: [
+      [
+        "arch/ARCH/make.config",
+        "You",
+        "Build variables — compiler flags, object list, include path",
+      ],
+      [
+        "arch/ARCH/linker.ld",
+        "You",
+        "Kernel load address, section layout, kernel bounds symbols",
+      ],
+      [
+        "arch/ARCH/boot/",
+        "You",
+        "Entry point, bootstrap paging, interrupt vectors, syscall entry, context switch",
+      ],
+      [
+        "arch/ARCH/kernel/",
+        "You",
+        "arch_init, GDT/IDT equivalent, paging, task management, syscall dispatch",
+      ],
+      ["arch/ARCH/drivers/", "You", "Console output, keyboard or serial input, block device"],
+      [
+        "arch/ARCH/include/arch/",
+        "You",
+        "Headers that kernel/ includes for arch-specific types and layout",
+      ],
+      [
+        "kernel/",
+        "Unchanged",
+        "PMM, kmalloc, VM, scheduler, object manager, block layer, MUPIXFS, FAT32, VFS, fd layer, ELF loader, panic",
+      ],
+      ["libc/", "Unchanged", "String functions, stdio, syscall wrapper, crt0"],
+    ],
+  }}
+/>

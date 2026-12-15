@@ -1,0 +1,233 @@
+---
+title: "Block Devices and FAT32"
+description: "How MUPIX talks to disks: the generic block layer, the polled ATA PIO driver with LBA28/48 and 4Kn detection, the read-only FAT32 core and its VFS adapter mounted at /disk."
+---
+
+import Table from '../../../components/DocTable.astro';
+import Feedback from '../../../components/DocFeedback.astro';
+import Accordion from '../../../components/DocAccordion.astro';
+
+The initrd lives in RAM, but MUPIX can also read a real disk. Three layers make that
+possible: a generic **block layer**, an **ATA PIO** driver for IDE disks, and a read-only
+**FAT32** filesystem exposed through the VFS at `/disk`. This page covers all three.
+
+## The Block Layer
+
+`kernel/block/block.c` is a filesystem-agnostic device registry. A driver fills a
+`block_device_t`, points it at its own state and calls `block_register()`:
+
+```c
+// kernel/include/kernel/block.h
+struct block_device {
+    const char *name;          // "hda", "hdb", ...
+    uint32_t sector_size;      // from the device: 512 or 4096
+    uint64_t sector_count;     // 64-bit even if a driver is LBA28 today
+    int (*read)(block_device_t *dev, uint64_t lba, uint32_t count, void *buf);
+    int (*write)(block_device_t *dev, uint64_t lba, uint32_t count,
+                 const void *buf);
+    void *driver_data;
+    block_device_t *next;
+};
+```
+
+Registration validates the descriptor: non-NULL, a name, a read operation, and a
+power-of-two sector size. Duplicate names are rejected. Devices are appended in probe order
+so enumeration is deterministic. `block_find(name)` looks one up and `block_first()` returns
+the head of the list.
+
+`block_read()` and `block_write()` validate every request before forwarding it:
+
+- the device and buffer are non-NULL and the operation exists;
+- `lba + count` is checked with the **subtraction form** (`count > sector_count - lba`), so
+  it can neither overflow nor pass the end of the device;
+- `count * sector_size` must fit in a 32-bit address, because buffers are 32-bit kernel
+  (direct-mapped) addresses;
+- a zero-length request inside the device is a successful no-op.
+
+The layer knows nothing about filesystems or on-disk formats.
+
+## The ATA PIO Driver
+
+`arch/i386/drivers/ata.c` probes both IDE channels (primary `0x1F0`, secondary `0x170`) and
+both drive selects, and registers every plain ATA disk it finds as `hda`–`hdd`.
+
+It is **polled PIO**: IDENTIFY DEVICE at probe time, then program the LBA registers and
+move data through the 16-bit data port with `rep insw`/`outsw`. There is no IRQ handler and
+no interrupt setup involved. Every wait is bounded by `ATA_POLL_LIMIT`, so an absent or
+wedged drive reports an error instead of hanging the boot.
+
+Probe details:
+
+- `IDENTIFY DEVICE` (0xEC) is issued after selecting the drive.
+- A status of `0x00` (no device) or `0xFF` (floating bus) is rejected.
+- Word 0 bit 15 set means ATAPI, not a plain ATA disk → rejected.
+- Word 49 bit 9 must be set: the driver only does LBA addressing, never CHS.
+- LBA28 capacity comes from words 60/61; LBA48 capacity from words 100–103. The driver
+  uses LBA48 commands when the drive reports a 48-bit capacity, otherwise LBA28.
+- **Sector size:** word 106 bit 12 means the logical sector is longer than 256 words, i.e.
+  a 4Kn drive → `sector_size = 4096`. Bit 13 (512e) means a 4096-byte *physical* sector
+  with a 512-byte *logical* sector, so the logical size stays 512.
+
+Reads and writes are split into chunks of at most 255 sectors (the 8-bit count register).
+Writes finish with a cache-flush command. The driver therefore implements writes, but no
+current filesystem uses them.
+
+## The FAT32 Core
+
+`kernel/fs/fat32.c` is a pure on-disk parser that speaks only to `block_device_t`. It
+never casts a packed on-disk struct: everything is read as bytes and assembled with
+explicit little-endian helpers.
+
+### Byte-addressed I/O
+
+The device's sector size and the BPB's bytes-per-sector are independent (a 4Kn device with
+a 512-byte BPB works, and so does the reverse). `vol_read()` reads whole device sectors into
+a stack bounce buffer and copies the overlapping bytes:
+
+```c
+static int vol_read(fat32_volume_t *vol, uint64_t off, void *buf, size_t len)
+{
+    uint8_t bounce[FAT32_MAX_DEVICE_SECTOR];   // 4096
+    ...
+    while (len > 0) {
+        const uint64_t lba = off >> shift;
+        const uint32_t within = (uint32_t)(off & (sector_size - 1));
+        ...
+        block_read(vol->dev, lba, 1, bounce);
+        memcpy(out, bounce + within, chunk);
+        ...
+    }
+}
+```
+
+The core never allocates: one stack bounce buffer and one directory-entry buffer per scan
+are all the temporary storage it uses.
+
+### Mount Validation
+
+`fat32_mount()` reads the BPB at offset 0 and validates it in order:
+
+1. Device sector size is a power of two and at most 4096.
+2. BPB bytes-per-sector is 512/1024/2048/4096; sectors-per-cluster is a power of two and
+   `bytes_per_sector * sectors_per_cluster <= 65536`.
+3. Reserved sectors ≥ 1, number of FATs ≥ 1, total sectors non-zero, FAT size non-zero,
+   root cluster ≥ 2.
+4. If the extended flags say so, the active FAT is selected from them.
+5. **The type decision is made only by the cluster count**:
+   `clusters >= 65525 && clusters <= 0x0FFFFFF5`. That is the FAT specification's rule;
+   the BPB fields alone never decide FAT12/16/32.
+6. FAT[0] must contain the media descriptor and end-of-chain bits (a media mismatch is only
+   a warning).
+7. FAT[1]'s top bits give the volume state: a clear `ClnShut` bit marks the volume dirty, a
+   set `HrdErr` bit records a hard error.
+8. The FSInfo sector is read last. Its free-count and next-free values are kept as
+   **hints only** and never cause a mount failure.
+
+The parsed state lives in `fat32_volume_t` (geometry, active FAT, byte offsets, dirty
+flags, FSInfo hints).
+
+### Cluster Chains
+
+FAT entries are masked to 28 bits. `chain_next()` classifies a link:
+
+- `>= 0x0FFFFFF8` → end of chain;
+- `0x0FFFFFF7` (bad), `0`, a self-loop, or `>= 0x0FFFFFF0` → corruption;
+- `< 2` or beyond the volume's cluster count → invalid.
+
+Every walk is bounded by `cluster_count`, so a cyclic chain cannot loop forever, and a
+chain can never leave the volume.
+
+### Names
+
+Directory scans assemble long file names (LFN) from their sequence entries, verifying the
+checksum over the 11-byte short name. When no valid LFN is present the 8.3 name is shown,
+with the NT lowercase flags applied. Matching is ASCII case-insensitive on either the long
+or the short name, as FAT semantics require.
+
+### Reading Files
+
+- `fat32_open(path, &file)` resolves a path and positions a read cursor.
+- `fat32_open_at(first_cluster, size, pos, &file)` walks the chain to an arbitrary offset
+  so a stateless VFS read can continue where it left off.
+- `fat32_read(file, buf, len, &done)` copies data and keeps the current cluster in the
+  cursor so sequential reads never re-walk the chain from the start.
+
+## The VFS Adapter
+
+`kernel/fs/fat32_vfs.c` is a companion to the core, written only against its public
+cluster-level API. It keeps the core free of VFS types.
+
+- `fat32_vfs_mount()` allocates a `fat32_volume_t` into `sb->data`, mounts it, and creates the root inode from `volume->root_cluster`.
+- Each inode's private data holds the volume, first cluster, size, attributes and a sequential-read hint (`last_pos`, `last_cluster`, `last_index`). The hint is never authoritative: it is used only when the requested position matches exactly, and any mismatch falls back to `fat32_open_at()`.
+- `lookup`, `readdir`, `read` and `stat` are implemented; `write`, `create`, `unlink` and `mkdir` are `NULL`. The filesystem is **read-only**.
+- `destroy_inode` frees the private data; `destroy_super` frees the volume.
+
+At boot:
+
+```
+ata_init()
+  └─ probe hda..hdd → block_register()
+
+kmain → boot_mounts()
+  ├─ vfs_mount("/", mupixfs)
+  └─ block_first() → vfs_mount("/disk", fat32)
+        └─ fat32_mount() validates the BPB, FAT[0], FAT[1], FSInfo
+             └─ root inode = volume->root_cluster
+```
+
+The shell can then use `ls /disk` and `cat /disk/FILE`.
+
+## Limits
+
+<Table
+  data={{
+    headers: [{ content: "Limit" }, { content: "Details" }],
+    rows: [
+      [
+        "Read-only filesystem",
+        "The FAT32 core and VFS adapter have no write path; ATA writes exist but are unused",
+      ],
+      [
+        "Volume must start at LBA 0",
+        "The driver reads the BPB at offset 0 of the block device; there is no MBR/GPT partition-table parsing",
+      ],
+      [
+        "FAT32 only",
+        "FAT12, FAT16 and exFAT are rejected by the cluster-count rule",
+      ],
+      [
+        "No timestamps or attributes exposed",
+        "Only the directory bit affects the VFS node type",
+      ],
+      [
+        "ASCII case folding only",
+        "Long names are compared with ASCII case-insensitivity, not full Unicode folding",
+      ],
+      [
+        "Device sector at most 4096 bytes",
+        "The bounce buffer is fixed at FAT32_MAX_DEVICE_SECTOR",
+      ],
+      [
+        "Cluster size at most 64 KiB",
+        "Enforced at mount",
+      ],
+      [
+        "Polled ATA only",
+        "No DMA, no interrupts, no hot-plug or partition rescan",
+      ],
+    ],
+  }}
+/>
+
+## What Comes Next
+
+<Table
+  data={{
+    headers: [{ content: "Page" }, { content: "What it covers" }],
+    rows: [
+      ["vfs", "The mount table, inode model, object handles and file descriptors"],
+      ["filesystem", "The MUPIXFS initrd mounted at /"],
+      ["syscalls", "The open/read/write/readdir/stat interface user programs call"],
+    ],
+  }}
+/>

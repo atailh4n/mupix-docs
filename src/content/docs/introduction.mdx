@@ -1,0 +1,136 @@
+---
+title: "Introduction"
+description: "What MUPIX is, what you will learn from it, and how the project is organized today."
+---
+
+import Table from '../../components/DocTable.astro';
+import Feedback from '../../components/DocFeedback.astro';
+import Accordion from '../../components/DocAccordion.astro';
+
+MUPIX is an educational operating system for the x86 (i386) architecture. It is not meant
+to replace Linux or be used on real hardware day-to-day — it exists so you can read every
+line of it, understand what each piece does, and see how a real operating system is built
+from scratch.
+
+If you have ever wondered what actually happens between the moment you press the power
+button and the moment a shell prompt appears, MUPIX is a codebase small enough to answer
+that question completely.
+
+## What You Will Learn
+
+Working through MUPIX exposes you to the fundamental concepts that every operating system
+is built on. You do not need prior OS knowledge — just familiarity with C and a curiosity
+about how computers work at a low level.
+
+<Table
+  data={{
+    headers: [{ content: "Topic" }, { content: "What MUPIX shows you" }],
+    rows: [
+      [
+        "Boot process",
+        "How GRUB/QEMU hand control to the kernel, and how a bootstrap identity map is replaced by a higher-half kernel",
+      ],
+      [
+        "Segmentation & paging",
+        "How x86 two-level paging works, how the kernel direct-maps physical RAM, and how each process gets a private user half",
+      ],
+      [
+        "Physical memory management",
+        "How a bitmap tracks 4 KiB frames honestly across a 1 GiB managed window, including bootloader reservations",
+      ],
+      [
+        "Heap allocation",
+        "How kmalloc and kfree work internally — first-fit, splitting, coalescing",
+      ],
+      [
+        "Interrupts & exceptions",
+        "How the IDT is set up, how hardware signals are handled, and how a ring-3 page fault kills only the faulting task",
+      ],
+      [
+        "System calls",
+        "How user programs ask the kernel to do things via int 0x80, and how user pointers are validated",
+      ],
+      [
+        "Processes & scheduling",
+        "How the kernel creates tasks, switches between them, preempts them, forks, execs and reaps them",
+      ],
+      [
+        "Objects & handles",
+        "How an NT-style object manager gives out generation-checked handles, and how file descriptors are built on it",
+      ],
+      [
+        "Filesystems",
+        "How a Unix-style VFS mounts MUPIXFS and FAT32, and how the block layer talks to an ATA disk",
+      ],
+      ["ELF loading", "How the kernel parses and executes compiled programs into a fresh address space"],
+      [
+        "User space",
+        "How a minimal C runtime, init and an interactive shell work on top of the kernel",
+      ],
+    ],
+  }}
+/>
+
+## How the Project Is Organized
+
+MUPIX is split into layers. Each layer only depends on the layers below it — this makes it
+possible to read the code top-down or bottom-up.
+
+```
+mupix/
+├── arch/i386/          # Everything specific to the x86 CPU
+│   ├── boot/           # Boot assembly: entry point, interrupt vectors, syscall entry, context switch
+│   ├── kernel/         # GDT/IDT, paging, task management, syscall dispatch
+│   ├── drivers/        # VGA text output, keyboard input, ATA PIO disk
+│   ├── multiboot/      # Multiboot memory-map parsing
+│   └── include/arch/   # Architecture headers (memlayout, paging, gdt, idt, ...)
+│
+├── kernel/             # Architecture-independent kernel core
+│   ├── mm/             # Physical memory manager, heap allocator, virtual memory, scheduler
+│   ├── object/         # NT-style object manager (names, handles, access)
+│   ├── block/          # Generic block-device layer
+│   ├── fs/             # MUPIXFS, FAT32, VFS switch, file-descriptor layer
+│   ├── process/        # ELF loader
+│   ├── console/        # Backend-agnostic console output
+│   └── utility/        # Kernel log ring buffer (kmsg)
+│
+├── libc/               # Minimal C standard library (used by both kernel and user space)
+│
+├── user/
+│   ├── init/           # First user-space process
+│   ├── shell/          # Interactive shell
+│   ├── dmesg/ ps/ mem/  # Small programs around kernel syscalls
+│   └── user.ld         # User-space linker script
+│
+├── tools/
+│   └── mkmupixfs.c     # Host tool that builds the filesystem image
+│
+└── docs/               # This documentation (a separate content tree)
+```
+
+The separation between `arch/` and `kernel/` is intentional. If MUPIX were ever ported to
+ARM or RISC-V, the `kernel/` directory would stay almost entirely unchanged — only the
+`arch/` layer would need a new implementation.
+
+## What Gets Built
+
+Running `make ARCH=i386` produces two artifacts under `build/i386/` (with convenience
+symlinks `kernel.bin` and `mupixfs.img` at the project root):
+
+- **`kernel.bin`** — the kernel binary, linked at `0xC0100000` but loaded at `0x100000`.
+- **`mupixfs.img`** — a filesystem image containing `init`, `shell`, `dmesg`, `ps` and
+  `mem`, mounted by the kernel as its initial ramdisk at `/`.
+
+QEMU boots both together. The kernel initializes hardware, mounts the image, optionally
+mounts a FAT32 disk at `/disk`, loads `init` as the first user-space process, which then
+`exec`s `shell`.
+
+## Design choices in one paragraph
+
+The kernel runs in the higher half: it is linked at `0xC0100000`, loaded at `0x100000`, and
+all usable physical RAM is direct-mapped at `0xC0000000`, so physical addresses are reached
+through `phys_to_virt()`. Each user process has its own page directory whose upper half
+(PDE 768–1023) is shared with the kernel and whose lower half is private. File descriptors
+are NT-style object handles: 32-bit values that pack a slot index and a generation, backed
+by a per-process handle table. On top of that sits a Unix-style VFS with a mount table,
+inodes and files, serving MUPIXFS at `/` and a read-only FAT32 driver at `/disk`.

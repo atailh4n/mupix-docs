@@ -1,0 +1,241 @@
+---
+title: "Get Started"
+description: "Install the toolchain, build MUPIX out-of-tree, test it, and run it in QEMU with an optional FAT32 disk."
+---
+
+import Table from '../../components/DocTable.astro';
+import Feedback from '../../components/DocFeedback.astro';
+import Accordion from '../../components/DocAccordion.astro';
+
+This guide takes you from a fresh machine to a running MUPIX instance in QEMU. There are
+four steps: get the code, set up the tools, build, and run.
+
+<Feedback
+  icon
+  variant="info"
+  title="Linux or WSL required"
+  description="The MUPIX build system assumes a Linux environment. On Windows, use WSL2 (Ubuntu 22.04 or later). On macOS, a Linux VM or Docker container works best."
+/>
+
+## Step 1 — Clone the Repository
+
+Open a terminal and run:
+
+```bash
+git clone https://github.com/atailh4n/mupix.git
+cd mupix
+```
+
+Everything from here on is run from inside the `mupix/` directory.
+
+## Step 2 — Install the Toolchain
+
+MUPIX is built with **clang/lld** and **NASM**, not with a GCC cross-compiler. The kernel
+is compiled for the `i386-elf` target (`clang --target=i386-elf`), and the user-space
+programs are compiled with plain `-m32`; both are handled by the Makefile.
+
+```bash
+# Debian / Ubuntu / WSL
+sudo apt update
+sudo apt install clang lld nasm make qemu-system-x86
+
+# Arch Linux
+sudo pacman -S clang lld nasm make qemu
+
+# Fedora
+sudo dnf install clang lld nasm make qemu-system-x86
+```
+
+For building a bootable ISO you also need GRUB's rescue tool and xorriso:
+
+```bash
+# Debian / Ubuntu
+sudo apt install grub-pc-bin xorriso
+# Fedora
+sudo dnf install grub2-tools-extra xorriso
+```
+
+Verify the essentials:
+
+```bash
+clang --version
+ld.lld --version
+nasm --version
+qemu-system-i386 --version
+```
+
+<Accordion title="Why clang instead of a GCC cross-compiler?">
+
+Older versions of MUPIX used a hand-built `i686-elf-gcc`. The current build uses clang,
+which is a cross-compiler by nature: `--target=i386-elf` selects 32-bit x86 code with an
+ELF output format, and the host clang can do this without a separate compiler build. The
+linker is `ld.lld`, which understands the same target through `-m elf_i386` and the
+linker script at `arch/i386/linker.ld`.
+
+</Accordion>
+
+## Step 3 — Build
+
+From the `mupix/` directory:
+
+```bash
+make ARCH=i386
+```
+
+`ARCH` defaults to `i386`, so plain `make` does the same thing. `./build_i386.sh` is a
+thin wrapper around it.
+
+The build is **out-of-tree**: every object, dependency file, binary and host tool goes
+under `build/`. The source tree stays clean; at the end two convenience symlinks are
+placed in the project root:
+
+- `kernel.bin` → `build/i386/kernel.bin` — the kernel binary
+- `mupixfs.img` → `build/i386/mupixfs.img` — the initrd containing `init`, `shell`,
+  `dmesg`, `ps` and `mem`
+
+<Feedback
+  icon
+  variant="danger"
+  title="Build failed?"
+  description="The most common cause is a missing tool. Check that clang, ld.lld and nasm are installed and on PATH. The kernel target needs clang's i386-elf support; a distro-packaged clang includes it."
+/>
+
+Two build toggles are available:
+
+```bash
+make ARCH=i386 ENABLE_KMSG=0    # exclude the kernel log ring buffer
+make ARCH=i386 ENABLE_VFS=0     # build without the VFS configuration flag
+```
+
+## Step 4 — Run in QEMU
+
+The Makefile has ready-made targets:
+
+```bash
+make run           # curses display, serial to stdio
+make run-headless  # no display, serial only
+```
+
+Both depend on the build and pass the artifacts from `build/i386/`. The equivalent manual
+command is:
+
+```bash
+qemu-system-i386 \
+  -kernel build/i386/kernel.bin \
+  -initrd build/i386/mupixfs.img \
+  -serial stdio \
+  -display curses
+```
+
+What each flag does:
+
+<Table
+  data={{
+    headers: [{ content: "Flag" }, { content: "Purpose" }],
+    rows: [
+      [
+        "-kernel kernel.bin",
+        "Load the kernel binary directly (QEMU handles Multiboot for you)",
+      ],
+      [
+        "-initrd mupixfs.img",
+        "Load the filesystem image as a Multiboot module — this is where init, shell and the other programs live",
+      ],
+      [
+        "-serial stdio",
+        "Forward the kernel's serial port to your terminal — useful for debug output",
+      ],
+      [
+        "-display curses",
+        "Render the VGA console as text in your terminal. Use -display gtk for a window, or -display none for serial only.",
+      ],
+    ],
+  }}
+/>
+
+If everything worked you will see the MUPIX boot messages followed by a shell prompt.
+
+<Feedback
+  icon
+  variant="success"
+  title="MUPIX is running"
+  description="You should see kernel initialization messages and then a shell prompt. Type 'help' to see available commands (including ls and cat)."
+/>
+
+### Adding a disk for `/disk`
+
+At boot the kernel mounts the initrd at `/` and, if the first block device holds a FAT32
+volume, mounts that disk at `/disk`. With no disk attached, `/disk` simply is not mounted.
+To attach one, create a FAT32 image and pass it as an IDE drive:
+
+```bash
+dd if=/dev/zero of=disk.img bs=1M count=64
+mkfs.vfat -F 32 disk.img
+# copy a file in (mtools), e.g. mcopy -i disk.img hello.txt ::
+qemu-system-i386 \
+  -kernel build/i386/kernel.bin \
+  -initrd build/i386/mupixfs.img \
+  -drive file=disk.img,format=raw,if=ide \
+  -serial stdio -display curses
+```
+
+You can then list it from the shell with `ls /disk` and read files with `cat /disk/NAME`.
+
+## Building an ISO
+
+```bash
+make iso
+```
+
+This stages the kernel and initrd under `build/iso/`, copies the GRUB config, and calls
+`grub-mkrescue` (or `grub2-mkrescue`) to produce `mupix.iso`. There is no xorriso-only
+fallback: xorriso alone cannot produce an El Torito image without GRUB's boot image. Boot
+it with:
+
+```bash
+qemu-system-i386 -cdrom mupix.iso -serial stdio -display curses
+```
+
+## Tests
+
+Host-side unit tests run on your Linux machine, not in QEMU:
+
+```bash
+make test-host    # runs scripts/run_tests.sh
+make test         # full kernel build + host tests
+```
+
+There are currently eight suites: MUPIXFS, ELF32, libc string routines, the PMM
+allocator, the object manager, the block layer, the FAT32 core and the VFS core. Several
+of them compile the real kernel source against host libc, so they exercise the same code
+the kernel runs.
+
+## Clean and Rebuild
+
+```bash
+make clean       # remove build/ and the root symlinks
+make distclean   # clean + remove mupix.iso
+make ARCH=i386
+```
+
+Everything gets rebuilt from source on the next `make`.
+
+## What to Read Next
+
+Now that MUPIX is running, the best order to explore the code is:
+
+<Table
+  data={{
+    headers: [{ content: "Page" }, { content: "What it covers" }],
+    rows: [
+      ["arch-i386", "The boot sequence — from Multiboot handoff to kernel main"],
+      ["paging", "How the higher-half direct map and per-process address spaces work"],
+      ["kernel-mm", "Physical memory manager, heap allocator, and VMM"],
+      ["multitasking", "How the scheduler, fork/exec and context switching work"],
+      ["syscalls", "How user programs communicate with the kernel"],
+      ["filesystem", "The MUPIXFS initrd format"],
+      ["vfs", "Mounts, inodes, files, object handles and descriptors"],
+      ["fat32", "The block layer, ATA disk and the read-only FAT32 driver"],
+    ],
+  }}
+/>

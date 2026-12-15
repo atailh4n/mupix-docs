@@ -1,0 +1,80 @@
+<a id="mupix-site-title" href="/" class="site-title sl-flex" aria-label="MUPIX Docs home">
+	<img id="mupix-site-logo" src="/trademarks/logo.svg" alt="" width="32" height="32" />
+	<span translate="no">MUPIX</span>
+</a>
+
+<script>
+	const logo = document.querySelector<HTMLImageElement>('#mupix-site-logo');
+	const siteTitle = document.querySelector<HTMLAnchorElement>('#mupix-site-title');
+
+	if (!logo || !siteTitle) {
+		throw new Error('MUPIX logo elements are missing from the site header.');
+	}
+
+	const modeKey = 'mupix-logo-mode';
+	const clicksKey = 'mupix-logo-clicks';
+	const currentMode = sessionStorage.getItem(modeKey);
+	let logoMode = currentMode ?? (Math.random() < 0.1 ? 'simba' : 'main');
+
+	if (currentMode === null) {
+		sessionStorage.setItem(modeKey, logoMode);
+	}
+
+	const updateLogo = () => {
+		const simba = logoMode === 'simba';
+		logo.src = simba ? '/trademarks/simba.svg' : '/trademarks/logo.svg';
+		logo.alt = simba ? "Simba the cat, MUPIX's mascot" : '';
+	};
+
+	updateLogo();
+
+	siteTitle.addEventListener('click', (event) => {
+		if (siteTitle.pathname === window.location.pathname) {
+			event.preventDefault();
+		}
+
+		if (logoMode === 'simba') return;
+
+		const now = Date.now();
+		const recentClicks = (sessionStorage.getItem(clicksKey) ?? '')
+			.split(',')
+			.map(Number)
+			.filter((time) => Number.isFinite(time) && now >= time && now - time <= 3000);
+		recentClicks.push(now);
+
+		if (recentClicks.length >= 10) {
+			logoMode = 'simba';
+			sessionStorage.setItem(modeKey, logoMode);
+			sessionStorage.removeItem(clicksKey);
+			updateLogo();
+			return;
+		}
+
+		sessionStorage.setItem(clicksKey, recentClicks.join(','));
+	});
+</script>
+
+<style>
+	.site-title {
+		align-items: center;
+		gap: var(--sl-nav-gap);
+		font-size: var(--sl-text-h4);
+		font-weight: 600;
+		color: var(--sl-color-text-accent);
+		text-decoration: none;
+		white-space: nowrap;
+		min-width: 0;
+	}
+
+	span {
+		overflow: hidden;
+	}
+
+	img {
+		height: calc(var(--sl-nav-height) - 2 * var(--sl-nav-pad-y));
+		width: auto;
+		max-width: 100%;
+		object-fit: contain;
+		object-position: 0 50%;
+	}
+</style>

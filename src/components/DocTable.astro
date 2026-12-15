@@ -1,0 +1,25 @@
+---
+interface Props {
+	data: {
+		headers: { content: string }[];
+		rows: (string | number)[][];
+	};
+}
+
+const { data } = Astro.props;
+---
+
+<table>
+	<thead>
+		<tr>
+			{data.headers.map((header) => <th scope="col">{header.content}</th>)}
+		</tr>
+	</thead>
+	<tbody>
+		{data.rows.map((row) => (
+			<tr>
+				{row.map((cell) => <td>{cell}</td>)}
+			</tr>
+		))}
+	</tbody>
+</table>

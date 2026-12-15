@@ -1,0 +1,609 @@
+---
+title: "System Calls"
+description: "How user-space programs request kernel services in MUPIX: the privilege boundary and ABI, user-pointer validation, the 1..20 syscall table, and the object-handle file descriptors behind open/read/write."
+---
+
+import Table from '../../../components/DocTable.astro';
+import Feedback from '../../../components/DocFeedback.astro';
+import Accordion from '../../../components/DocAccordion.astro';
+
+A system call is the controlled gate between user space and the kernel. User programs run
+with restricted CPU privileges; they cannot touch hardware, manage memory, or control other
+processes directly. The only legal way to request a privileged action is through a mechanism
+the kernel has explicitly set up. In MUPIX, that mechanism is software interrupt `0x80`.
+
+## The Privilege Boundary
+
+x86 CPUs enforce a privilege model called **protection rings**. Ring 0 is the kernel; it can
+execute any instruction and access any memory. Ring 3 is user space; it runs with a
+restricted permission set enforced by the CPU in hardware.
+
+When a user process tries to access a hardware port, map memory, or manipulate another
+process directly, the CPU faults. The only way to cross the boundary legally is to trigger
+a software interrupt that lands in a handler the kernel registered at boot.
+
+![Ring diagram](/images/kernel_rings.png)
+
+<Feedback
+  icon
+  variant="info"
+  title="Why int 0x80?"
+  description="MUPIX follows the same convention as early Linux on i386. The number 0x80 has no hardware significance; it is just a vector chosen to be outside the range of hardware IRQs (0x00–0x1F for CPU exceptions, 0x20–0x2F for PIC-remapped IRQs)."
+/>
+
+```
+User Process (Ring 3)
+       │
+       │  int $0x80
+       ▼
+  IDT entry 0x80  ──▶  isr_syscall  (arch/i386/boot/syscall_entry.asm)
+                              │
+                              │  call syscall_handler
+                              ▼
+                  arch/i386/kernel/syscall.c
+                              │
+                    ┌─────────┴──────────┐
+                    ▼                    ▼
+               sys_fork             sys_open
+               sys_exit             sys_readfd
+               ...                  ...
+```
+
+## Calling Convention (ABI)
+
+ABI stands for **Application Binary Interface**: the contract between user space and the
+kernel defining which registers carry which values. MUPIX uses a simple register-based
+ABI:
+
+<Table
+  data={{
+    headers: [{ content: "Register" }, { content: "Role" }],
+    rows: [
+      ["eax", "Syscall number (input) / Return value (output)"],
+      ["ebx", "First argument"],
+      ["ecx", "Second argument"],
+      ["edx", "Third argument"],
+    ],
+  }}
+/>
+
+A user program puts the syscall number in `eax`, arguments in `ebx`/`ecx`/`edx`, then
+executes `int $0x80`. After the syscall returns, `eax` holds the result: 0 on success, a
+negative value on error, or a meaningful value like a PID or file descriptor.
+
+The wrapper in `libc/src/syscall.c` encapsulates this so user programs never write inline
+assembly themselves:
+
+```c
+uint32_t syscall(uint32_t num, uint32_t a, uint32_t b, uint32_t c)
+{
+    int ret;
+    asm volatile(
+        "int $0x80"
+        : "=a"(ret)
+        : "a"(num), "b"(a), "c"(b), "d"(c)
+        : "memory");
+    return ret;
+}
+```
+
+The `"memory"` clobber tells the compiler the instruction may read or write any memory,
+preventing it from caching values in registers across the boundary.
+
+## What Happens at the CPU Level
+
+When `int $0x80` fires, the CPU:
+
+1. Looks up IDT entry `0x80` (wired with DPL 3 in `idt_init()`).
+2. Sees it is a Ring 0 gate and switches the stack to the kernel stack in the TSS.
+3. Pushes `EFLAGS`, `CS`, and `EIP` onto the new stack so `iretd` can return later.
+4. Jumps to `isr_syscall` in `arch/i386/boot/syscall_entry.asm`.
+
+`isr_syscall` saves the full CPU state so the kernel can inspect and modify all registers:
+
+```nasm
+isr_syscall:
+    push 0          ; Dummy error code (keeps frame uniform with exceptions)
+    push 0x80       ; Interrupt number
+    pushad          ; EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI
+    push ds
+    push es
+    push fs
+    push gs
+
+    mov ax, 0x10    ; Kernel data segment
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+
+    push esp        ; Pass pointer to the saved frame as struct regs *
+    call syscall_handler
+    add esp, 4
+
+    pop gs
+    pop fs
+    pop es
+    pop ds
+    popad
+    add esp, 8      ; Clean up error code and int number
+    iretd
+```
+
+The key detail is `push esp` before calling `syscall_handler`. The saved register state on
+the stack is a `struct regs`. Passing its pointer lets the C handler both read the user's
+arguments and write the return value back into `eax`. When `iretd` fires, the modified
+`eax` is what the user process sees.
+
+## The Syscall Table
+
+`syscall_handler` in `arch/i386/kernel/syscall.c` validates the number in `eax` and
+dispatches through a table of function pointers. Any number outside the table, or entry 0,
+returns `-1` and logs the invalid call to the console:
+
+```c
+static syscall_ptr syscall_table[] = {
+    NULL,        // 0  - invalid
+    sys_print,   // 1  - print string
+    sys_clear,   // 2  - clear screen
+    sys_yield,   // 3  - yield CPU
+    sys_fork,    // 4  - fork process
+    sys_exit,    // 5  - exit process
+    sys_execve,  // 6  - exec new program
+    sys_getpid,  // 7  - get process ID
+    sys_sleep,   // 8  - sleep for ticks
+    sys_reboot,  // 9  - reboot system
+    sys_wait,    // 10 - wait for child process
+    sys_read,    // 11 - read one key from the console
+    sys_dmesg,   // 12 - read kernel log ring buffer
+    sys_open,    // 13 - open file
+    sys_readfd,  // 14 - read file descriptor
+    sys_writefd, // 15 - write file descriptor
+    sys_closefd, // 16 - close file descriptor
+    sys_ps,      // 17 - process listing
+    sys_meminfo, // 18 - memory information
+    sys_readdir, // 19 - read a directory entry
+    sys_stat,    // 20 - stat a path
+};
+```
+
+## File Descriptors Are Object Handles
+
+The file syscalls do not use small sequential integers. A descriptor returned by `open` is
+an **object handle** from the current process's handle table
+(`kernel/include/kernel/object.h`, `kernel/fs/fd.c`):
+
+- A handle packs a slot index in the low 16 bits and a slot **generation** in the high 16
+  bits.
+- A stale handle (one whose slot was closed and reused) fails to resolve because the
+  generation no longer matches.
+- Descriptors are therefore non-sequential and only meaningful to the process that owns
+  them. User space must treat them as opaque: test only `fd < 0`, and pass the value back
+  unchanged.
+- `fork` duplicates the handle table: the child gets independent slots that reference the
+  **same** open-file objects, so parent and child share the read offset, exactly like POSIX.
+  Closing one side does not close the other.
+- `fd 1` and `fd 2` are not handles: the write syscall treats them as console special cases.
+- Slot 0 is never allocated. The generation is 16 bits: once it reaches `0x8000`
+  (after 32767 reuses of a slot) the `int` cast turns negative, and after 65535 it wraps
+  back to 1. Widening the encoding is a later extension.
+
+## Syscall Reference
+
+<Accordion title="1; sys_print: Write string to console">
+
+Writes a NUL-terminated string to the console. The kernel copies the string from user space
+first; it never dereferences a user pointer directly.
+
+<Table
+  data={{
+    headers: [{ content: "Register" }, { content: "Value" }],
+    rows: [
+      ["eax", "1"],
+      ["ebx", "Pointer to NUL-terminated string"],
+      ["ecx", "VGA color byte (accepted, currently ignored)"],
+      ["edx", "1 to append newline (accepted, currently ignored)"],
+    ],
+  }}
+/>
+
+**Returns:** 0 on success, -1 if the string pointer fails the user-space bounds check.
+
+```c
+syscall(1, (uint32_t)"Hello, world!", WHITE_COLOR, 1);
+```
+
+</Accordion>
+
+<Accordion title="2; sys_clear: Clear the screen">
+
+Clears the entire VGA text buffer. Takes no arguments. **Returns:** always 0.
+
+</Accordion>
+
+<Accordion title="3; sys_yield: Voluntarily give up the CPU">
+
+Surrenders the CPU to the scheduler (`task_yield()` → `sched_schedule()`). The calling
+process resumes when the scheduler comes back around to it. **Returns:** always 0.
+
+</Accordion>
+
+<Accordion title="4; sys_fork: Create a child process">
+
+Creates a copy of the current process: a new task descriptor, a cloned private address
+space, a new kernel stack, a copied register frame with `eax = 0`, and a duplicated handle
+table.
+
+**Returns:** the child's PID to the parent; the child sees 0; -1 on failure.
+
+```c
+int fork(void) { return syscall(4, 0, 0, 0); }
+```
+
+</Accordion>
+
+<Accordion title="5; sys_exit: Terminate current process">
+
+Marks the calling task `TASK_ZOMBIE`, records the status, and reschedules. The parent reaps
+the zombie later. Never returns.
+
+<Table
+  data={{
+    headers: [{ content: "Register" }, { content: "Value" }],
+    rows: [["eax", "5"], ["ebx", "Exit status code"]],
+  }}
+/>
+
+```c
+void exit(int status) { syscall(5, status, 0, 0); while (1) ; }
+```
+
+</Accordion>
+
+<Accordion title="6; sys_execve: Replace process image">
+
+Replaces the current process image with an ELF binary loaded from MUPIXFS. The path is
+copied from user space; `task_execve()` builds a fresh address space, loads the ELF, frees
+the old one, and enters ring 3. The PID and handle table are preserved.
+
+<Table
+  data={{
+    headers: [{ content: "Register" }, { content: "Value" }],
+    rows: [
+      ["eax", "6"],
+      ["ebx", "Pointer to path string"],
+      ["ecx", "argv array pointer (accepted, not dereferenced yet)"],
+      ["edx", "envp array pointer (accepted, not dereferenced yet)"],
+    ],
+  }}
+/>
+
+**Returns:** does not return on success; -1 on failure (file not found, bad ELF).
+
+```c
+int execve(const char *path, char *const argv[], char *const envp[]) {
+    return syscall(6, (uint32_t)path, (uint32_t)argv, (uint32_t)envp);
+}
+```
+
+</Accordion>
+
+<Accordion title="7; sys_getpid: Get current process ID">
+
+Returns the PID of the currently running task. The boot task is PID 1.
+
+**Returns:** the current task's PID as `uint32_t`.
+
+```c
+int getpid(void) { return syscall(7, 0, 0, 0); }
+```
+
+</Accordion>
+
+<Accordion title="8; sys_sleep: Sleep for N ticks">
+
+Blocks the calling task for approximately N scheduler ticks: `sched_sleep()` sets
+`wake_tick`, marks the task `TASK_BLOCKED` and reschedules. The timer wakes it.
+
+<Table
+  data={{
+    headers: [{ content: "Register" }, { content: "Value" }],
+    rows: [["eax", "8"], ["ebx", "Number of ticks to sleep"]],
+  }}
+/>
+
+**Returns:** always 0 (the return is written when the task is scheduled again).
+
+</Accordion>
+
+<Accordion title="9; sys_reboot: Reboot the machine">
+
+Reboots via the x86 keyboard controller reset line (port `0x64`, command `0xFE`) and halts
+in a loop. Never returns.
+
+</Accordion>
+
+<Accordion title="10; sys_wait: Wait for a child process to exit">
+
+Waits for a child to exit, optionally writing its status. The status pointer is validated
+with `paging_user_range_ok()` **before** reaping, so a bad pointer cannot lose the child. If
+children exist but none has exited, the task yields and tries again.
+
+<Table
+  data={{
+    headers: [{ content: "Register" }, { content: "Value" }],
+    rows: [["eax", "10"], ["ebx", "Pointer to int for exit status, or NULL"]],
+  }}
+/>
+
+**Returns:** the exited child's PID, or -1 if there is no child.
+
+```c
+int wait(int *status) { return syscall(10, (uint32_t)status, 0, 0); }
+```
+
+</Accordion>
+
+<Accordion title="11; sys_read: Read one character from the console">
+
+Reads one character from the console input. If no key is available the process yields and
+retries until one arrives, so it blocks without busy-spinning. This is console input, not a
+file descriptor read.
+
+<Table
+  data={{
+    headers: [{ content: "Register" }, { content: "Value" }],
+    rows: [
+      ["eax", "11"],
+      ["ebx", "Pointer to output buffer"],
+      ["ecx", "Buffer size (only 1 byte is ever written)"],
+    ],
+  }}
+/>
+
+**Returns:** 1 on success, -1 for a NULL buffer, a size below 1, or an invalid destination.
+
+`gets()` in `libc/src/unistd.c` builds line input with echo, backspace handling and
+printable-character filtering on top of it.
+
+</Accordion>
+
+<Accordion title="12; sys_dmesg: Read the kernel log">
+
+Copies the kernel log ring buffer (`kernel/utility/kmsg.c`) into a user buffer.
+
+<Table
+  data={{
+    headers: [{ content: "Register" }, { content: "Value" }],
+    rows: [
+      ["eax", "12"],
+      ["ebx", "User buffer"],
+      ["ecx", "Capacity in bytes"],
+    ],
+  }}
+/>
+
+**Returns:** bytes copied (excluding the terminator), or -1 when `ENABLE_KMSG=0`, the
+buffer is NULL, capacity is ≤ 1, or the range is invalid.
+
+</Accordion>
+
+<Accordion title="13; sys_open: Open a file or directory">
+
+Resolves a path through the VFS and installs a descriptor.
+
+<Table
+  data={{
+    headers: [{ content: "Register" }, { content: "Value" }],
+    rows: [
+      ["eax", "13"],
+      ["ebx", "Pointer to path string"],
+      ["ecx", "VFS_O_* flags (0 means read-only)"],
+    ],
+  }}
+/>
+
+**Returns:** a positive descriptor (an opaque object handle) or -1.
+
+```c
+int open(const char *path) { return syscall(13, (uint32_t)path, 0, 0); }
+```
+
+</Accordion>
+
+<Accordion title="14; sys_readfd: Read from a descriptor">
+
+<Table
+  data={{
+    headers: [{ content: "Register" }, { content: "Value" }],
+    rows: [
+      ["eax", "14"],
+      ["ebx", "Descriptor"],
+      ["ecx", "User buffer"],
+      ["edx", "Byte count"],
+    ],
+  }}
+/>
+
+**Returns:** bytes read (0 at EOF), or -1. The whole destination range is validated once
+with `paging_user_range_ok(..., write=true)` before `fd_read()` fills it.
+
+</Accordion>
+
+<Accordion title="15; sys_writefd: Write to a descriptor">
+
+<Table
+  data={{
+    headers: [{ content: "Register" }, { content: "Value" }],
+    rows: [
+      ["eax", "15"],
+      ["ebx", "Descriptor"],
+      ["ecx", "User buffer"],
+      ["edx", "Byte count"],
+    ],
+  }}
+/>
+
+`fd 1` and `fd 2` write raw bytes to the console in bounded chunks. Any other positive fd
+goes through `fd_write()` to the VFS file. **Returns:** bytes written or -1.
+
+</Accordion>
+
+<Accordion title="16; sys_closefd: Close a descriptor">
+
+Closes the handle, drops its reference, and bumps the slot generation. **Returns:** 0 or -1
+for an invalid/stale handle.
+
+</Accordion>
+
+<Accordion title="17; sys_ps: List processes">
+
+Dumps the scheduler's task ring (PID and state) to the console via `sched_dump()`.
+**Returns:** always 0.
+
+</Accordion>
+
+<Accordion title="18; sys_meminfo: Print memory statistics">
+
+Prints the physical memory limit, total/used/free frames and the unmanaged tail above
+1 GiB, from `pmm_get_stats()`. **Returns:** always 0.
+
+</Accordion>
+
+<Accordion title="19; sys_readdir: Read one directory entry">
+
+<Table
+  data={{
+    headers: [{ content: "Register" }, { content: "Value" }],
+    rows: [
+      ["eax", "19"],
+      ["ebx", "Directory descriptor"],
+      ["ecx", "Name buffer"],
+      ["edx", "Buffer capacity"],
+    ],
+  }}
+/>
+
+Advances the file position by one. **Returns:** 0 on success, -1 at the end of the
+directory or on error.
+
+</Accordion>
+
+<Accordion title="20; sys_stat: Stat a path">
+
+<Table
+  data={{
+    headers: [{ content: "Register" }, { content: "Value" }],
+    rows: [
+      ["eax", "20"],
+      ["ebx", "Pointer to path string"],
+      ["ecx", "Pointer to struct mupix_stat"],
+    ],
+  }}
+/>
+
+**Returns:** 0 on success, -1 on error.
+
+The result layout is shared ABI, mirrored in `kernel/include/kernel/fd.h` and
+`libc/include/unistd.h`:
+
+```c
+struct mupix_stat {
+    uint32_t ino;    // filesystem inode number
+    uint32_t type;   // MUPIX_S_IFREG (0) or MUPIX_S_IFDIR (1)
+    uint32_t size;   // file size in bytes (0 for directories)
+    uint32_t mode;   // permission bits (not enforced yet)
+    uint32_t nlink;  // link count
+};
+```
+
+</Accordion>
+
+## User Space Safety
+
+The kernel never trusts a pointer passed in from user space. Every user-provided string or
+buffer is validated by `paging_user_range_ok()` in `arch/i386/kernel/paging.c`, the single
+authoritative check:
+
+```c
+int copy_from_user(void *dest, const void *src, size_t n)
+{
+    if (n == 0)
+        return 0;
+    if (!paging_user_range_ok((uint32_t)(uintptr_t)src, n, false))
+        return -1;
+    memcpy(dest, src, n);
+    return 0;
+}
+
+int copy_to_user(void *dest, const void *src, size_t n)
+{
+    if (n == 0)
+        return 0;
+    if (!paging_user_range_ok((uint32_t)(uintptr_t)dest, n, true))
+        return -1;
+    memcpy(dest, src, n);
+    return 0;
+}
+```
+
+The check walks the page directory currently loaded in CR3 and requires every page in the
+range to be present, user-accessible (both PDE and PTE) and, for a write, writable at both
+levels. It also rejects any range that reaches `KERNEL_VIRT_BASE` using the subtraction
+form, so an overflowing `addr + len` can never pass. Unlike the old fixed `USER_SPACE_LIMIT`
+check, this works with per-process page tables: an unmapped or supervisor-only page is
+rejected even if its numeric address looks like user space.
+
+`strncpy_from_user()` validates page by page while copying a string, so a valid string that
+ends at the edge of a mapping is not rejected.
+
+## Adding a New Syscall
+
+<Accordion title="Step-by-step guide">
+
+**1.** Write a handler in `arch/i386/kernel/syscall.c`:
+
+```c
+static void sys_foo(struct regs *r)
+{
+    // Read arguments from r->ebx, r->ecx, r->edx
+    // Write the return value into r->eax
+    r->eax = 0;
+}
+```
+
+**2.** Append it to `syscall_table[]` at the next available index (21).
+
+**3.** Add a libc wrapper in `libc/src/unistd.c` and declare it in
+`libc/include/unistd.h`:
+
+```c
+int foo(void) { return syscall(21, 0, 0, 0); }
+```
+
+**4.** Rebuild both kernel and user space (`libc/src` is compiled into both).
+
+<Feedback
+  icon
+  variant="danger"
+  title="Keep the table and libc in sync"
+  description="A syscall number is a stable ABI: once a user program depends on it, renumbering breaks the program. Add new entries at the end and update libc/include/unistd.h together with the kernel table."
+/>
+
+</Accordion>
+
+## What Is Not Implemented Yet
+
+<Table
+  data={{
+    headers: [{ content: "Feature" }, { content: "Status" }],
+    rows: [
+      ["Filesystem write support", "No create/unlink/mkdir/write; MUPIXFS and FAT32 are read-only"],
+      ["Permission enforcement", "mode is stored on inodes but tasks carry no uid/gid"],
+      ["argv / envp delivery", "execve accepts the pointers but the kernel never reads them"],
+      ["Signals", "Not present"],
+      ["dup / dup2 / mmap / pipe", "Not present"],
+      ["Handle widening", "16-bit slot generation; wraps after 65535 reuses"],
+    ],
+  }}
+/>

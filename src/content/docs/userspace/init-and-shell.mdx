@@ -1,0 +1,310 @@
+---
+title: "User Space: init and shell"
+description: "How MUPIX transitions from kernel mode to ring 3, what init does as the first process, how the shell reads commands and implements help/ls/cat/ps/mem/dmesg, and what the minimal libc provides."
+---
+
+import Table from '../../../components/DocTable.astro';
+import Feedback from '../../../components/DocFeedback.astro';
+import Accordion from '../../../components/DocAccordion.astro';
+
+Everything documented so far has been kernel code — running in Ring 0, with full access to
+hardware and memory. At some point the kernel has to hand control to a user program. This
+document covers how that transition happens and what the user-space programs actually do.
+
+## The Transition to User Space
+
+After `arch_init()` finishes setting up hardware, it calls `kmain()`. `kmain()` initializes
+the object manager, mounts the filesystems, and creates the first user process:
+
+```c
+void kmain(void)
+{
+    console_init();
+    object_init();
+    boot_mounts();          // "/" = MUPIXFS, "/disk" = FAT32 if present
+
+    ...
+    task_create(init_wrapper);
+
+    while (1)
+        arch_idle();
+}
+```
+
+`init_wrapper` is a kernel task whose only job is to become `init`:
+
+```c
+void init_wrapper()
+{
+    /*
+     * init is a user process: give it a private address space before
+     * loading.  Its first exec replaces and frees this directory.
+     */
+    const phys_addr_t init_dir = paging_create_user_dir();
+    task_get_current()->page_dir = init_dir;
+    paging_switch(init_dir);
+
+    size_t size;
+    void *elf_data = mupixfs_load_file("init", &size);
+    elf_load(elf_data, &entry_point);
+
+    enter_user_mode(entry_point);
+}
+```
+
+```
+kernel (Ring 0)
+    │
+    │  kmain() → task_create(init_wrapper) → ELF load
+    ▼
+init  (Ring 3, private address space)
+    │
+    │  execve("shell", ...)
+    ▼
+shell (Ring 3)
+```
+
+The kernel never "goes away" — it is still there handling interrupts, syscalls, and the
+scheduler. But from the user's perspective, everything starts with `init`.
+
+## init: The First Process
+
+`user/init/init.c` is MUPIX's equivalent of Unix `init`. Its current job is simple: print a
+message, exec `shell`, and report a failure if exec does not work.
+
+```c
+int main(const int argc, char *argv[])
+{
+    printf("definit: Starting interactive shell...\n");
+
+    char *args[] = { "shell", NULL };
+    int rc = execve("shell", args, NULL);
+    if (rc < 0)
+    {
+        printf("definit: execve failed!\\n");
+        return 1;
+    }
+
+    return 0;
+}
+```
+
+Some notes:
+
+- `execve` replaces the whole process image, so nothing after it runs on success. `init`
+  does not fork here; the shell simply replaces it.
+- There is no respawn loop: when the shell exits, no init process remains to restart it.
+  A fuller init would fork, wait, and loop.
+- `argv` is accepted by the syscall but not delivered by the kernel yet, so `args` is
+  effectively unused by the shell.
+
+## The Shell
+
+`user/shell/shell.c` is a small command interpreter. It loops forever: print a prompt, read
+a line, match the command, execute it.
+
+```c
+while (1)
+{
+    syscall(1, (uint32_t)"> ", 15, 0);   // print prompt
+    memset(cmd, 0, sizeof(cmd));
+    gets(cmd, sizeof(cmd));              // line input via sys_read
+
+    if (strcmp(cmd, "help") == 0)         { ... }
+    else if (strcmp(cmd, "ls") == 0 || memcmp(cmd, "ls ", 3) == 0)  cmd_ls(...);
+    else if (strcmp(cmd, "cat") == 0 || memcmp(cmd, "cat ", 4) == 0) cmd_cat(...);
+    else if (strcmp(cmd, "version") == 0) { ... }
+    ...
+}
+```
+
+### Available Commands
+
+<Table
+  data={{
+    headers: [
+      { content: "Command" },
+      { content: "What it does" },
+      { content: "Syscalls used" },
+    ],
+    rows: [
+      ["help", "Lists commands", "printf → sys_print (1)"],
+      ["version", "Prints MUPIX v0.5", "printf → sys_print (1)"],
+      ["printf <text>", "Prints the rest of the line", "sys_print (1)"],
+      ["clear", "Clears the VGA screen", "sys_clear (2)"],
+      ["ls [path]", "Lists a directory (default /)", "stat (20), open (13), readdir (19), close (16)"],
+      ["cat <path>", "Prints a file", "stat (20), open (13), read (14), write (15), close (16)"],
+      ["ps", "Dumps the scheduler task list", "sys_ps (17)"],
+      ["mem", "Prints PMM statistics", "sys_meminfo (18)"],
+      ["dmesg", "Prints the kernel log", "sys_dmesg (12)"],
+      ["reboot", "Sleeps 30 ticks then reboots", "sys_sleep (8), sys_reboot (9)"],
+      ["exit", "Returns from main — libc exits", "sys_exit (5) via return"],
+    ],
+  }}
+/>
+
+### ls
+
+`cmd_ls` first calls `stat()` to check that the path exists and is a directory, then opens
+it and drains it with `readdir()`:
+
+```c
+fd = open(path);
+if (fd < 0) { ... }
+
+while (readdir(fd, name, sizeof(name)) == 0)
+    printf("%s\n", name);
+
+close(fd);
+```
+
+Because `open` on a directory yields a descriptor whose file position advances on every
+`readdir`, the loop simply runs until the VFS reports the end of the directory. `ls /disk`
+works whenever a FAT32 disk is attached.
+
+### cat
+
+`cmd_cat` stats the path, rejects directories, opens the file, and copies it out in 512-byte
+chunks:
+
+```c
+while ((n = read(fd, buf, sizeof(buf))) > 0)
+{
+    int off = 0;
+    while (off < n)
+    {
+        int w = write(1, buf + off, n - off);  // fd 1 = console
+        if (w <= 0) break;
+        off += w;
+    }
+}
+close(fd);
+```
+
+The inner loop matters: a short write is legal, so the shell keeps writing until the whole
+chunk is out. `write(1, ...)` goes to the console special case in the kernel, not to a file.
+
+### How Input Works
+
+The prompt is printed with a direct `syscall(1, "> ", 15, 0)` rather than `printf`, which
+ensures it appears immediately before blocking on input. Input is collected by `gets()`
+from `libc/src/unistd.c`, which calls `syscall(11, ...)` in a loop to read one character at
+a time, echo it, and handle backspace. The shell never sees individual keystrokes.
+
+### How exit Works
+
+When the shell returns from `main()`, control goes back to `libc/src/crt0.asm`, the C
+runtime startup code that was the actual entry point. It called `main()`, and when `main()`
+returns it calls `exit(0)`, which issues `syscall(5, 0, 0, 0)`. The kernel marks the task a
+zombie and the scheduler moves on.
+
+## The libc Layer
+
+All user programs compile against MUPIX's minimal `libc/`. The functions map directly to
+syscalls:
+
+<Table
+  data={{
+    headers: [
+      { content: "libc function" },
+      { content: "Defined in" },
+      { content: "Syscall(s) used" },
+    ],
+    rows: [
+      ["printf()", "libc/src/stdio.c", "sys_print (1) for output"],
+      ["gets()", "libc/src/unistd.c", "sys_read (11) per character, sys_print (1) for echo"],
+      ["fork()", "libc/src/unistd.c", "sys_fork (4)"],
+      ["execve()", "libc/src/unistd.c", "sys_execve (6)"],
+      ["exit()", "libc/src/unistd.c", "sys_exit (5)"],
+      ["wait()", "libc/src/unistd.c", "sys_wait (10)"],
+      ["sleep()", "libc/src/unistd.c", "sys_sleep (8)"],
+      ["open/read/write/close", "libc/src/unistd.c", "13 / 14 / 15 / 16"],
+      ["readdir()/stat()", "libc/src/unistd.c", "19 / 20"],
+      ["dmesg()/ps()/meminfo()", "libc/src/unistd.c", "12 / 17 / 18"],
+      ["strlen / strcmp / memcpy / memset", "libc/src/string.c", "No syscalls — pure C"],
+    ],
+  }}
+/>
+
+There is no dynamic linking. Every user program is statically linked against these libc
+objects at build time; the Makefile lists them in `LIBC_USER_OBJS`:
+
+```makefile
+LIBC_USER_OBJS = \
+    libc/src/crt0.o    \
+    libc/src/string.o  \
+    libc/src/stdlib.o  \
+    libc/src/syscall.o \
+    libc/src/stdio.o   \
+    libc/src/unistd.o
+```
+
+## Build Flags for User Programs
+
+User programs are compiled freestanding, without assuming a host OS:
+
+```makefile
+USER_CFLAGS  = -m32 -fno-stack-protector -fno-builtin -nostdinc \
+               -fno-pie -ffreestanding -Ilibc/include
+USER_LDFLAGS = -m elf_i386 -T user/user.ld
+```
+
+<Table
+  data={{
+    headers: [{ content: "Flag" }, { content: "Why it is needed" }],
+    rows: [
+      ["-m32", "Produce 32-bit x86 code — must match the kernel's architecture"],
+      ["-fno-stack-protector", "No stack canaries; the kernel has no handler for a canary failure"],
+      ["-fno-builtin", "Use MUPIX's libc functions instead of GCC built-ins"],
+      ["-nostdinc", "Do not search system include paths — only libc/include"],
+      ["-fno-pie", "No position-independent code; the ELF loader maps at fixed addresses"],
+      ["-ffreestanding", "No hosted C environment assumptions"],
+    ],
+  }}
+/>
+
+`user/user.ld` places the program at the virtual address the ELF loader expects, so no
+relocation is needed at load time.
+
+## What Is Not Implemented Yet
+
+<Table
+  data={{
+    headers: [{ content: "Feature" }, { content: "Status" }],
+    rows: [
+      ["Shell argument parsing", "Commands are matched as fixed prefixes; no quoting or tokenization"],
+      ["Running arbitrary programs", "No exec command in the shell; execve exists but the shell does not use it"],
+      ["init respawn / wait", "init execs the shell directly and never restarts it"],
+      ["Environment variables", "execve envp is always NULL and is not read by the kernel"],
+      ["Permissions", "Inode modes are stored but not enforced"],
+    ],
+  }}
+/>
+
+## What Comes Next
+
+You have now read through the entire MUPIX stack — from the Multiboot header in `boot.asm`
+to the shell prompt in `shell.c`. Every layer builds on the one below it:
+
+```
+shell / init / dmesg / ps / mem   ← user/
+    │  syscalls
+    ▼
+kernel services                  ← arch/i386/kernel/syscall.c
+    │  fds, objects, VFS
+    ▼
+task management                  ← kernel/mm/sched.c, arch/i386/kernel/task.c
+    │  allocation
+    ▼
+heap + PMM                       ← kernel/mm/kmalloc.c, kernel/mm/pmm.c
+    │  address translation
+    ▼
+paging                           ← arch/i386/kernel/paging.c
+    │  hardware setup
+    ▼
+GDT / IDT / boot                 ← arch/i386/boot/, arch/i386/kernel/
+```
+
+If you want to extend MUPIX, natural next steps are implementing filesystem writes,
+delivering `argv` to user programs, adding an `exec` command to the shell, or porting the
+architecture layer to ARM or RISC-V using the adding-an-arch guide.

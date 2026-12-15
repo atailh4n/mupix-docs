@@ -1,0 +1,488 @@
+---
+title: "Paging & Virtual Memory"
+description: "How MUPIX runs in the higher half: x86 two-level paging, the direct map at 0xC0000000, per-process page directories with a shared kernel half, paging_switch as the only CR3 writer, and validated user pointers."
+---
+
+import Table from '../../../components/DocTable.astro';
+import Feedback from '../../../components/DocFeedback.astro';
+import Accordion from '../../../components/DocAccordion.astro';
+
+Before any C code in MUPIX can safely use a pointer, the kernel must tell the CPU how to
+translate addresses. That translation mechanism is **paging**. This document explains what
+paging is, how the x86 hardware implements it, and exactly what MUPIX does to set it up
+today.
+
+## What is Paging?
+
+Every address a program uses — including the kernel itself — is a **virtual address**. The
+CPU does not send virtual addresses to RAM directly. Instead, it walks a structure called
+a **page table** to translate each virtual address into a **physical address** before the
+memory access happens. This translation is done in hardware, transparently, on every
+single memory access.
+
+This separation between virtual and physical addresses is what makes several important
+things possible:
+
+- Two processes can use the same virtual address range without interfering with each other
+  (each gets its own page directory).
+- The kernel can protect its own memory from user programs by keeping its half of every
+  address space supervisor-only.
+- Memory does not need to be physically contiguous — a program can have a large contiguous
+  virtual address space backed by scattered physical pages.
+
+<Feedback
+  icon
+  variant="info"
+  title="MUPIX is not identity-mapped"
+  description="The kernel is linked at 0xC0100000 and loaded at 0x100000. Physical memory is reached through a direct map at 0xC0000000 + phys, and each process has a private user half. The old identity-mapped, single-address-space design is gone."
+/>
+
+## How x86 Paging Works
+
+x86 uses a **two-level page table** structure. Every virtual address is split into three
+fields:
+
+```
+ 31          22 21          12 11           0
+┌────────────┬──────────────┬──────────────┐
+│  PD Index  │   PT Index   │    Offset    │
+│  (10 bits) │  (10 bits)   │  (12 bits)   │
+└────────────┴──────────────┴──────────────┘
+```
+
+- **PD Index** (bits 31–22): selects one of 1024 entries in the **Page Directory**.
+- **PT Index** (bits 21–12): selects one of 1024 entries in the **Page Table** the
+  directory entry points to.
+- **Offset** (bits 11–0): the byte offset within the 4 KB page.
+
+The CPU starts from **CR3**, which holds the physical address of the page directory, then
+does two table lookups and adds the offset. This is a **page walk**, done entirely in
+hardware.
+
+Each entry in both levels is a 32-bit value: the lower 12 bits are flags and the upper 20
+bits are the physical address of the next level (or the page itself).
+
+<Table
+  data={{
+    headers: [{ content: "Flag" }, { content: "Bit" }, { content: "Meaning" }],
+    rows: [
+      ["PAGING_PAGE_PRESENT", "0", "This entry is valid. If 0, any access triggers a page fault."],
+      ["PAGING_PAGE_RW", "1", "If 1, the page is writable. If 0, read-only."],
+      ["PAGING_PAGE_USER", "2", "If 1, ring 3 can access this page. If 0, only ring 0."],
+      ["PAGING_PAGE_PCD", "4", "Page cache disable — used for the VGA/ROM window so writes reach the device."],
+    ],
+  }}
+/>
+
+They are defined in `arch/i386/include/arch/paging.h`:
+
+```c
+#define PAGING_PAGE_PRESENT 0x1
+#define PAGING_PAGE_RW      0x2
+#define PAGING_PAGE_USER    0x4
+#define PAGING_PAGE_PCD     0x10
+```
+
+## Address Layout
+
+The whole kernel is written around one constant offset, defined in
+`arch/i386/include/arch/memlayout.h`:
+
+```c
+#define KERNEL_VIRT_BASE  0xC0000000u   // direct-map base
+#define KERNEL_PHYS_BASE  0x100000u     // where the kernel is loaded
+#define KERNEL_VIRT_START (KERNEL_VIRT_BASE + KERNEL_PHYS_BASE) // 0xC0100000
+#define DIRECT_MAP_LIMIT  0x40000000u   // 1 GiB of physical address space
+
+#define phys_to_virt(p) ((void *)(uintptr_t)((uint32_t)(uintptr_t)(p) + KERNEL_VIRT_BASE))
+#define virt_to_phys(p) ((uint32_t)(uintptr_t)(p) - KERNEL_VIRT_BASE)
+```
+
+```
+0x00000000  ┌──────────────────────────┐
+            │  physical memory         │
+            │  (direct-mapped window)  │
+0x40000000  ├──────────────────────────┤  ← DIRECT_MAP_LIMIT
+            │  not managed on i386     │
+            └──────────────────────────┘
+0xC0000000  ┌──────────────────────────┐
+            │  direct map: 0xC0000000+p│
+0xC0100000  ├──────────────────────────┤  ← kernel image (linked here)
+            │  kernel text/data/bss    │
+            └──────────────────────────┘
+0xFFFFFFFF
+```
+
+Every dereference of a physical address goes through `phys_to_virt()`. The inverse,
+`virt_to_phys()`, is only valid for pointers in the direct map. These are macros, not
+functions, so they remain constant expressions usable in static initializers (for example
+the VGA text buffer).
+
+The page directory index of `0xC0000000` is 768, which is why the kernel half is PDE
+768–1023: exactly the top 1 GiB of the 4 GiB address space.
+
+## The Bootstrap Map
+
+Before `arch_init()` runs, `boot.asm` has already enabled paging. It builds a temporary
+directory that:
+
+- identity-maps the first 64 MiB (`BOOTSTRAP_MAP_MB`), and
+- direct-maps the same 64 MiB at `0xC0000000`, sharing the page tables.
+
+That is enough to execute the high-linked kernel and let it call C functions with a valid
+stack. It is deliberately temporary: the identity half is discarded when
+`paging_init()` installs the real directory.
+
+## What paging_init() Does
+
+`paging_init()` in `arch/i386/kernel/paging.c` runs after `pmm_init()` (it needs frames for
+page tables) and before the heap. It does five things:
+
+### 1. Allocate and zero the real page directory
+
+```c
+const phys_addr_t dir_phys = pmm_alloc();
+/* Everything touched before the CR3 switch must be in the bootstrap map. */
+if (dir_phys == 0 || dir_phys >= BOOTSTRAP_MAP_LIMIT)
+    panic("paging: page directory outside the bootstrap map");
+
+uint32_t *dir = (uint32_t *)phys_to_virt(dir_phys);
+memset(dir, 0, PMM_FRAME_SIZE);
+```
+
+`BOOTSTRAP_MAP_LIMIT` is 64 MiB. Until CR3 is reloaded, the code can only touch memory that
+the bootstrap map covers, so every page table allocated here must come from low frames.
+
+### 2. Direct-map usable RAM and the first MiB
+
+```c
+for (each usable region) {
+    if (region->start >= DIRECT_MAP_LIMIT)
+        continue;
+    uint32_t end = min(region->end, DIRECT_MAP_LIMIT);
+    map_direct_range(dir, region->start, end, PRESENT | RW);
+}
+
+map_direct_range(dir, 0x000000, 0x0A0000, PRESENT | RW);
+map_direct_range(dir, 0x0A0000, 0x100000, PRESENT | RW | PCD); // VGA/ROM uncached
+```
+
+Only usable regions are mapped (plus the first MiB, where Multiboot data and legacy devices
+live). A hole in the physical map has no direct-map alias, and the PMM never hands out
+frames from it. The VGA/ROM window is mapped with `PAGING_PAGE_PCD` so writes reach the
+device instead of sitting in the CPU cache.
+
+`map_direct_range()` allocates page tables on demand through `pmm_alloc()` and fills one
+PTE per 4 KiB of physical memory.
+
+### 3. Verify the new directory before it goes live
+
+The kernel checks that `phys_to_virt(0x1000)` is mapped, that the VGA address is mapped
+**and uncached**, and only then publishes the directory:
+
+```c
+kernel_page_dir = dir;
+kernel_dir_phys = dir_phys;
+```
+
+### 4. Load CR3
+
+```c
+asm volatile("cli");
+asm volatile("mov %0, %%cr3" : : "r"((uint32_t)dir_phys) : "memory");
+asm volatile("sti");
+```
+
+Interrupts stay off across the switch: a handler must never run against a half-installed
+address space.
+
+### 5. Probe the result
+
+After the switch, the kernel:
+
+- reads `phys_to_virt(0x1000)` (proving the direct map works and the identity map is gone),
+- allocates a frame, writes and reads a pattern through `phys_to_virt(frame)`, then frees
+  it (proving PMM frames are writable through the direct map),
+- checks that the top of managed RAM is mapped (walk only, no write),
+- checks that the VGA uncached mapping is writable (`vga_mapping_ok()`).
+
+Any failure panics with a precise message rather than faulting mysteriously later.
+
+<Feedback
+  icon
+  variant="info"
+  title="The identity map is gone"
+  description="The final kernel directory has no entries below KERNEL_VIRT_BASE. Low virtual addresses only appear later as user mappings. Any code that assumes virtual == physical after paging_init() is a bug; use phys_to_virt()/virt_to_phys()."
+/>
+
+## map_page: Mapping Individual Pages
+
+Once paging is active, new mappings are created with `map_page()`, which operates on the
+directory currently loaded in CR3 (`kernel_page_dir`):
+
+```c
+void map_page(uint32_t vaddr, uint32_t paddr, uint32_t flags)
+{
+    const uint32_t pd_idx = vaddr >> 22;
+    const uint32_t pt_idx = (vaddr >> 12) & 0x3FF;
+    uint32_t *page_dir = kernel_page_dir;
+
+    if (page_dir == NULL)
+        panic("map_page: paging not initialized");
+
+    /*
+     * User pages live in the private lower half only.  A user mapping at
+     * or above KERNEL_VIRT_BASE would alias the direct map or the kernel
+     * image into ring 3.
+     */
+    if ((flags & PAGING_PAGE_USER) && vaddr >= KERNEL_VIRT_BASE)
+        panic("map_page: user mapping above KERNEL_VIRT_BASE");
+
+    if (!(page_dir[pd_idx] & PAGING_PAGE_PRESENT)) {
+        const phys_addr_t new_pt = pmm_alloc();
+        uint32_t *pt = (uint32_t *)phys_to_virt(new_pt);
+        memset(pt, 0, PMM_FRAME_SIZE);
+        page_dir[pd_idx] = (uint32_t)new_pt | PRESENT | RW | USER;
+    }
+
+    uint32_t *pt = (uint32_t *)phys_to_virt(page_dir[pd_idx] & ~0xFFFu);
+
+    /* A user page requires the directory entry to allow user access too. */
+    page_dir[pd_idx] |= (flags & (PAGING_PAGE_USER | PAGING_PAGE_RW));
+
+    pt[pt_idx] = paddr | flags;
+
+    asm volatile("invlpg (%0)" ::"r"(vaddr) : "memory");
+}
+```
+
+Three details:
+
+**Both levels must allow access.** The CPU checks the PDE *and* the PTE. If a PTE has
+`PAGE_USER` but the PDE does not, the access still faults. The line that ORs the flags into
+the PDE is the fix for that class of bug.
+
+**`invlpg`** invalidates the TLB entry for the address. The CPU caches page-table lookups;
+without it the old mapping would survive until a full CR3 reload.
+
+**New page tables** come from the PMM via `pmm_alloc()` when no table exists for the
+address.
+
+## Per-Process Address Spaces
+
+Every task descriptor carries `page_dir`, the physical address of its directory (`0`
+means the kernel address space). The paging API manages them:
+
+<Table
+  data={{
+    headers: [{ content: "Function" }, { content: "What it does" }],
+    rows: [
+      [
+        "paging_create_user_dir()",
+        "Allocates a directory, zeroes it, copies PDE 768..1023 from the kernel directory. The user half (PDE 0..767) is empty and private.",
+      ],
+      [
+        "paging_clone_dir(src)",
+        "Creates a new directory and eagerly copies every present user page into a fresh frame, preserving flags. Used by fork. No copy-on-write.",
+      ],
+      [
+        "paging_destroy_dir(dir)",
+        "Frees every user frame and page table in PDE 0..767, then the directory. A no-op for 0; refuses to destroy the kernel or active directory.",
+      ],
+      [
+        "paging_switch(dir)",
+        "Points kernel_page_dir at dir (0 selects the kernel directory), skips the write if already active, otherwise writes CR3. The only CR3 writer outside paging_init().",
+      ],
+      [
+        "paging_kernel_dir_phys()",
+        "Returns the physical address of the kernel directory.",
+      ],
+    ],
+  }}
+/>
+
+The sharing rule is the heart of the design: **the kernel half is shared by reference, the
+user half is private.** A process can never see or modify another process's user pages, but
+every address space can always reach the kernel's direct map and code.
+
+`sched_schedule()` calls `paging_switch(next->page_dir)` before switching stacks. Every
+space maps the kernel half, so the CR3 switch is safe at that point and also flushes the
+TLB.
+
+## User-Pointer Validation
+
+The kernel never trusts a pointer passed in from ring 3. `paging_user_range_ok()` is the
+single authoritative check, used directly by `syscall.c` and wrapped by
+`copy_from_user()` / `copy_to_user()`:
+
+```c
+bool paging_user_range_ok(uint32_t addr, size_t len, bool write)
+{
+    if (len == 0)
+        return true;
+
+    if (addr >= KERNEL_VIRT_BASE || len > (size_t)(KERNEL_VIRT_BASE - addr))
+        return false;
+
+    if (kernel_page_dir == NULL)
+        return false;
+
+    const uint32_t last = addr + (uint32_t)len - 1;
+
+    for (uint32_t page = addr & ~0xFFFu;; page += 0x1000)
+    {
+        const uint32_t pde = kernel_page_dir[page >> 22];
+        if (!(pde & PRESENT) || !(pde & USER))
+            return false;
+        if (write && !(pde & RW))
+            return false;
+
+        const uint32_t *pt = (const uint32_t *)phys_to_virt(pde & ~0xFFFu);
+        const uint32_t pte = pt[(page >> 12) & 0x3FF];
+        if (!(pte & PRESENT) || !(pte & USER))
+            return false;
+        if (write && !(pte & RW))
+            return false;
+
+        if (page >= (last & ~0xFFFu))
+            break;
+    }
+    return true;
+}
+```
+
+Key properties:
+
+- The end of the range is checked with the **subtraction form**
+  (`len > KERNEL_VIRT_BASE - addr`), so `addr + len` can never overflow into the kernel
+  half.
+- Every page the range touches must be present and user-accessible at **both** levels,
+  and writable at both levels for `copy_to_user()`.
+- `len == 0` is trivially valid: nothing is accessed. Callers may still reject a NULL base.
+- It has no side effects and allocates nothing, so it is safe in a syscall or a fault
+  handler.
+
+`strncpy_from_user()` validates page by page while copying, so a valid string ending at the
+edge of a mapping is not rejected.
+
+## The Virtual Memory API
+
+`kernel/mm/vm.c` sits above `paging.c` and provides a cleaner interface the rest of the
+kernel uses:
+
+<Table
+  data={{
+    headers: [{ content: "Function" }, { content: "What it does" }],
+    rows: [
+      [
+        "vm_init()",
+        "Verifies kernel_page_dir is set up. Panics if paging_init() was not called first.",
+      ],
+      [
+        "vm_map_page(vaddr, paddr, flags)",
+        "Maps a virtual address. If paddr is 0, allocates a physical frame from the PMM automatically.",
+      ],
+      [
+        "vm_unmap_page(vaddr)",
+        "Clears the page table entry and invalidates the TLB entry.",
+      ],
+      [
+        "vm_get_page_info(vaddr, paddr, flags)",
+        "Returns the physical address and flags for a mapped virtual address. Returns 0 if not mapped.",
+      ],
+      [
+        "vm_handle_fault(regs)",
+        "Called by the interrupt dispatcher on exception 14 (page fault).",
+      ],
+    ],
+  }}
+/>
+
+## Page Fault Handling
+
+When the CPU cannot complete a memory access — the page is not present, or the access
+violates a permission — it raises **exception 14**, the page fault. The faulting virtual
+address is placed in CR2 by the CPU.
+
+`vm_handle_fault()` reads CR2 and logs the address, EIP, error code and reason to the
+console/serial, then decides based on where the fault came from:
+
+```c
+if ((r->cs & 3) == 3)
+{
+    // Ring 3: kill only the faulting task.
+    sched_exit(-1);
+}
+
+// Ring 0: a kernel bug.
+panic("PAGE FAULT NOT IMPLEMENTED");
+```
+
+The `cs` register is authoritative for "came from user mode". The error code's user bit is
+also set when *ring 0* touches a user page; that is a kernel bug (an unchecked user
+pointer) and must still panic. A user fault becomes a zombie task and the parent reaps it
+(see the multitasking page); no signal is delivered.
+
+The error code bits are still useful for diagnosis:
+
+<Table
+  data={{
+    headers: [
+      { content: "Error code bit" },
+      { content: "Meaning when set" },
+      { content: "Meaning when clear" },
+    ],
+    rows: [
+      ["Bit 0", "Protection violation (page present but access denied)", "Page was not present at all"],
+      ["Bit 1", "Fault caused by a write", "Fault caused by a read"],
+      ["Bit 2", "CPU was in ring 3 when the fault occurred", "CPU was in ring 0"],
+    ],
+  }}
+/>
+
+<Feedback
+  icon
+  variant="warning"
+  title="No demand paging, COW or stack growth"
+  description="A fault is never resolved productively: user faults terminate the task and kernel faults panic. Demand paging (loading pages from disk on first access), copy-on-write (sharing pages after fork until one writes) and automatic stack growth are natural extensions for MUPIX."
+/>
+
+## Memory Layout After paging_init
+
+```
+0x00000000  ┌──────────────────────────────┐
+            │  first MiB: Multiboot data,  │  ← direct-mapped, VGA/ROM uncached
+            │  BIOS/VGA/ROM                │
+0x00100000  ├──────────────────────────────┤  ← kernel loaded here (0x100000)
+            │  Kernel text + data + BSS    │  linked at 0xC0100000
+            ├──────────────────────────────┤  ← __kernel_end
+            │  Multiboot structs, initrd   │  ← reserved by the PMM
+            │  Page tables, heap frames   │  ← allocated from the PMM bitmap
+            ├──────────────────────────────┤
+            │  Free physical RAM           │  ← direct-mapped, managed by PMM
+            └──────────────────────────────┘  ← min(highest usable, 1 GiB)
+```
+
+Everything the PMM hands out is reachable at `0xC0000000 + phys`. Nothing is reachable at
+its identity address after `paging_init()`.
+
+## What Comes Next
+
+With paging active, the kernel has a stable, translated address space. The next two
+layers build on top of it:
+
+<Table
+  data={{
+    headers: [{ content: "Page" }, { content: "What it covers" }],
+    rows: [
+      [
+        "kernel-mm",
+        "PMM bitmap accounting, kmalloc heap, and how they use the direct map",
+      ],
+      [
+        "multitasking",
+        "How per-process directories are created, cloned on fork, replaced on exec and destroyed at reap",
+      ],
+    ],
+  }}
+/>
