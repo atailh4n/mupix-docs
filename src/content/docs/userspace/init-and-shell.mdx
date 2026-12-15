@@ -147,31 +147,34 @@ the process-server test image, not the default initrd.)
 
 ## The Ring-3 Servers
 
-The shell starts the servers and installs the client end of each endpoint at a fixed
-descriptor, so every program it runs inherits them:
+The shell starts the servers and hands each one the server side of an endpoint. Servers
+publish their endpoint under `/services/<name>`, and clients discover it with
+`service_open()` instead of inheriting a fixed descriptor:
 
 <Table
   data={{
     headers: [
       { content: "Server" },
-      { content: "Descriptor" },
+      { content: "Discovery" },
       { content: "What it does" },
     ],
     rows: [
-      ["consrv", "0/1/2", "Console input and output over IPC; the shell keeps CLOEXEC spares of the real console"],
-      ["blksrv", "7", "Owns a block device through a device capability (ATA port I/O on i386, virtio-blk MMIO on riscv64)"],
-      ["fssrv", "8", "Runs the FAT32/VFS stack in user space over the block server"],
-      ["netsrv", "9", "Runs the IPv4/TCP/UDP/DNS stack over a virtio-net device capability"],
-      ["procsrv", "10", "Process management policy over the kernel kill/proc_list primitives"],
+      ["consrv", "owns fds 0/1/2", "Console input and output over IPC; the shell keeps CLOEXEC spares of the real console"],
+      ["blksrv", "/services/block", "Owns a block device through a device capability (ATA port I/O on i386, virtio-blk MMIO on riscv64)"],
+      ["fssrv", "/services/fs", "Runs the FAT32/VFS stack in user space over the block server"],
+      ["netsrv", "/services/net", "Runs the IPv4/TCP/UDP/DNS stack over a virtio-net device capability"],
+      ["procsrv", "/services/proc", "Process management policy over the kernel kill/proc_list primitives"],
       ["dispsrv", "display fd 3 (demo)", "Renders a terminal and client windows into the framebuffer; enabled with ENABLE_DISPLAY_DEMO"],
     ],
   }}
 />
 
-The server fds are deliberately inherited (not `FD_CLOEXEC`); the shell's private console
-duplicates are deliberately close-on-exec. This is an **experimental** discovery
-convention: the intended replacement is to publish the endpoints in the object namespace
-and open them by name, like `/devices`. `sdk/ABI.md` section 6.11 documents it.
+The shell's own copies of the client ends (slots 7-10) are shell-private and marked
+`FD_CLOEXEC`, so children do not inherit them; only the console stays a descriptor
+convention on 0/1/2. `/services` is the same mechanism `/devices` uses, and it is still
+evolving: publishing is root-only, per-service modes do not exist yet, and replies are
+not tagged with their requester. The [ring-3 servers page](/services/ring3-servers/)
+documents each server and the remaining gaps.
 
 ## The libc Layer
 
@@ -186,7 +189,7 @@ On riscv64 a second option exists: **musl 1.2.5**. The `musl/` directory is a po
 numbers); `make musl` fetches musl into `build/tools/musl`, builds it against the MUPIX
 ABI, and links the example programs. Static musl programs get `printf`, `malloc`, TLS,
 file I/O and real pthreads (`clone` + `futex`). There are no signals or dynamic linking
-there either.
+there either. The [musl page](/userspace/musl-on-mupix/) covers the port in detail.
 
 ## Build Flags for User Programs
 

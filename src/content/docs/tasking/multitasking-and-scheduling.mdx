@@ -211,7 +211,9 @@ the same queue even when their virtual addresses differ. `FUTEX_WAIT`, `WAKE`, `
 Together these are enough for **musl pthreads**: musl's `pthread_create` is `clone` with a
 TLS block and a stack, and `pthread_join` is the CLEARTID futex wait. The musl 1.2.5 port
 runs on riscv64 (`make musl` / `make musl-run`), and the in-tree `thtest`/`futextest`
-exercise the same primitives without musl.
+exercise the same primitives without musl. The
+[threads and futex page](/tasking/threads-and-futex/) goes deeper into the
+process/thread split, clone flag validation, TLS, exit_group and the futex operations.
 
 ## How execve() Works
 

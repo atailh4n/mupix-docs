@@ -22,7 +22,7 @@ export default defineConfig({
 				{
 					icon: 'github',
 					label: 'GitHub',
-					href: 'https://github.com/atailh4n/mupix',
+					href: 'https://github.com/atailh4n/mupix-kernel',
 				},
 			],
 			sidebar: [
@@ -37,6 +37,7 @@ export default defineConfig({
 					label: 'Architecture',
 					items: [
 						{ slug: 'arch/arch-i386' },
+						{ slug: 'arch/arch-riscv64' },
 						{ slug: 'arch/adding-an-arch' },
 					],
 				},
@@ -49,7 +50,14 @@ export default defineConfig({
 				},
 				{
 					label: 'Tasking',
-					items: [{ slug: 'tasking/multitasking-and-scheduling' }],
+					items: [
+						{ slug: 'tasking/multitasking-and-scheduling' },
+						{ slug: 'tasking/threads-and-futex' },
+					],
+				},
+				{
+					label: 'IPC & Objects',
+					items: [{ slug: 'ipc/objects-and-ipc' }],
 				},
 				{
 					label: 'ABI',
@@ -64,8 +72,31 @@ export default defineConfig({
 					],
 				},
 				{
+					label: 'Networking',
+					items: [{ slug: 'net/networking' }],
+				},
+				{
+					label: 'Services',
+					items: [{ slug: 'services/ring3-servers' }],
+				},
+				{
+					label: 'Security',
+					items: [{ slug: 'security/hardening' }],
+				},
+				{
 					label: 'User Space',
-					items: [{ slug: 'userspace/init-and-shell' }],
+					items: [
+						{ slug: 'userspace/init-and-shell' },
+						{ slug: 'userspace/musl-on-mupix' },
+					],
+				},
+				{
+					label: 'SDK',
+					items: [{ slug: 'sdk/abi-and-examples' }],
+				},
+				{
+					label: 'Reference',
+					items: [{ slug: 'reference/where-to-read-next' }],
 				},
 			],
 		}),

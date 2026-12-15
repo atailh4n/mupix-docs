@@ -1,0 +1,219 @@
+---
+title: "Security and Hardening"
+description: "What MUPIX does to contain untrusted user code: Unix credentials and DAC with root bypass, the FAT32 and MUPIXFS mode policy, negative-errno returns, user-pointer validation, ring-3 fault handling, the ChaCha20 CSPRNG, stack ASLR, stack canaries and W^X - and the protections it does not have yet."
+updatedAt: 2026-12-15
+---
+
+import Table from '../../../components/DocTable.astro';
+import Feedback from '../../../components/DocFeedback.astro';
+import Accordion from '../../../components/DocAccordion.astro';
+
+MUPIX is an educational OS with a Unix-style userland on top of a small trusted
+kernel core: user code is untrusted, servers are somewhat trusted, and the kernel is
+the only ring-0/S-mode code. This page collects the mechanisms that enforce that
+boundary and is explicit about the gaps. It is a map of what the code does, not a claim
+that the system is secure.
+
+# Credentials and Unix DAC
+
+Every process carries one `uid` and one `gid` (`process_t`). There is no
+real/effective split yet, so only the effective id exists. `setuid`/`setgid` follow
+simplified POSIX rules (`sched_task_setuid`/`setgid` in `kernel/include/kernel/sched.h`):
+
+- a task whose uid is 0 may set any uid or gid;
+- any other task may only re-set its current value (a no-op), so a task that dropped
+  from 0 can never regain it;
+- anything else is refused.
+
+Because the gate is the uid, a task dropping privileges must call `setgid()` first and
+`setuid()` last -- after `setuid` every `setgid` except the no-op is refused.
+
+File access goes through `vfs_permission()` (`kernel/fs/vfs.c`), classic Unix DAC:
+
+```c
+if (uid == 0)
+    return VFS_OK;            /* root bypasses DAC entirely */
+
+if (inode->uid == uid)
+    bits = (inode->mode >> 6) & 7u;
+else if (inode->gid == gid)
+    bits = (inode->mode >> 3) & 7u;
+else
+    bits = inode->mode & 7u;
+
+if ((mask & ~bits) != 0)
+    return VFS_ERR_ACCESS;
+```
+
+There is exactly one gid -- no supplementary groups -- and no ACLs. Root's bypass is a
+documented policy of the kernel, not a bug.
+
+<Feedback
+  icon
+  variant="warning"
+  title="uid 0 is the only privilege"
+  description="There is no capability model, no login, and no separation between a process that is root because init started it and one that became root. /devices objects, /services publishing and DMA buffer creation are all gated on uid 0. A capability-based redesign is future work."
+/>
+
+## Filesystem Mode Policy
+
+Neither filesystem stores Unix ownership, so each adapter synthesizes it:
+
+<Table
+  data={{
+    headers: [{ content: "Filesystem" }, { content: "Owner" }, { content: "Mode" }],
+    rows: [
+      ["MUPIXFS (initrd, /)", "uid 0 / gid 0", "Directories 0555, files 0444 -- read-only by construction"],
+      ["FAT32 (/disk)", "uid 0 / gid 0", "Directories 0755, files 0644; the FAT read-only attribute clears the write bits (0444)"],
+    ],
+  }}
+/>
+
+The practical effect on FAT32: anyone may read and traverse, only root may write or
+create. A `uid=/gid=/umask=` mount option is future work.
+
+# The Syscall Boundary: Negative Errno
+
+A syscall returns exactly one signed machine word. Failure is a **negative errno** in
+the result register (`-ENOENT`, `-EACCES`, `-EFAULT`); success values (descriptors, byte
+counts, pids) are unchanged. The numbers are Linux's -- and therefore musl's -- from
+`kernel/include/kernel/errno.h`, but MUPIX does not set a kernel-global `errno`.
+
+This matters for containment: there is no shared mutable error state a user process can
+influence, and the in-tree libc translates the range `[-4095, -1]` into `errno` plus
+`-1` in user space (`libc/src/errno.c`). Subsystems keep descriptive internal codes
+(`VFS_ERR_*`, `OBJ_ERR_*`) and map them at the boundary.
+
+# User-Pointer Validation
+
+The kernel never dereferences a pointer from user space directly. `paging_user_range_ok()`
+is the single authoritative check per architecture; `copy_from_user`,
+`copy_to_user` and `strncpy_from_user` are built on it.
+
+What it requires of a range:
+
+- the whole range lies below the architecture's user limit, checked with the
+  subtraction form so an overflowing `addr + len` can never wrap into the kernel half;
+- every page is present and the leaf is user-accessible (i386 also requires the user bit
+  on the page-directory entry);
+- for a write, every page is writable;
+- on riscv64, the leaf must also be readable (R is required; W implies R on RISC-V).
+
+On riscv64 the actual copy is bracketed by `arch_user_access_begin()`/`end()`, which
+set and clear `sstatus.SUM`: S-mode may only touch user pages inside that explicit
+window (the copy helpers and the console/IPC paths built on them). `strncpy_from_user`
+validates page by page, so a valid string ending at the edge of a mapping is not
+rejected.
+
+<Accordion title="Why this is stronger than a USER_SPACE_LIMIT check">
+
+With per-process page tables, a numeric address inside the user range can still be
+unmapped or supervisor-only. The walk uses the active directory, so it rejects exactly
+those. The same walk is what makes futex keys trustworthy: the physical address of the
+word comes from the caller's own page tables.
+
+</Accordion>
+
+# Ring-3 Fault Handling
+
+A fault from user mode kills only the faulting task:
+
+<Table
+  data={{
+    headers: [{ content: "Architecture" }, { content: "Path" }],
+    rows: [
+      [
+        "i386",
+        "vm_handle_fault(): the ring is taken from r->cs, not from the error code's user bit, then sched_exit(-1) marks the task a zombie. The parent reaps it later.",
+      ],
+      [
+        "riscv64",
+        "trap_dispatch(): a page fault or any other U-mode exception goes to user_task_abort(), which prints cause/sepc/stval/pid/tick and calls sched_exit(-1).",
+      ],
+    ],
+  }}
+/>
+
+The opposite rule holds for kernel faults: a page fault from ring 0/S-mode prints the frame and panics. The distinction is deliberate -- a bad user pointer is the user's problem, a bad kernel pointer is a kernel bug.
+
+# Memory Protections
+
+## W^X and Page Permissions
+
+- The riscv64 kernel image is mapped with exact permissions: `.text` `R+X`, `.rodata`
+  `R`, `.data`/`.bss` `R+W`; the direct map is executable only during the hand-off and
+  loses `X` in `paging_lock_down()`.
+- i386 has no NX bit without PAE, so execute permission is implicit. The ELF loader
+  still enforces W^X as far as it can: a `PT_LOAD` segment without `PF_W` has its leaf
+  write bits cleared, in ring 3 and ring 0 alike.
+- `PROT_NONE` on riscv64 becomes a valid leaf with `U` cleared (a leaf with no R/W/X
+  would be a pointer to the next level), so U-mode faults while the kernel can still
+  read and free it at teardown. On i386 the user bit is cleared.
+- Anonymous `mmap` may ask for `PROT_WRITE|PROT_EXEC`: W^X is a kernel rule, not a user
+  one, and a JIT needs it. File-backed mappings do not exist yet.
+
+## Stack ASLR-lite
+
+Only the initial user stack is randomized. It keeps its size and is shifted **down** by
+a random number of 4 KiB pages from a 32-page (128 KiB) window
+(`kernel/include/kernel/aslr.h`). The executable image stays at its linked address:
+PIE and full ASLR are future work. The stack shift is per `execve`, on both
+architectures.
+
+## Stack Canaries
+
+The kernel and the in-tree userland are built with `-fstack-protector-strong` (on i386
+the userland also uses `-mstack-protector-guard=global`). The kernel guard is a mixed
+timestamp installed at the start of the boot path (`rdtsc` on i386, `rdtime` on
+riscv64); the userland guard is seeded by `crt0` from `getrandom()`. `__stack_chk_fail`
+panics in the kernel and prints plus `exit(127)` in user space
+(`libc/src/stack_chk.c`).
+
+<Feedback
+  icon
+  variant="warning"
+  title="Early boot runs with a zero canary"
+  description="The guard lives in .bss and is zero until the boot path installs it. Code that runs before that point is protected by a zero canary, i.e. not protected at all. Both boot paths document this (arch_init on i386, higher_half_main / riscv64_main on riscv64), and riscv64's higher-half main is compiled with no_stack_protector because it installs the canary part-way through its own frame."
+/>
+
+# The CSPRNG
+
+`kernel/random/random.c` is a software DRBG built on the ChaCha20 block function
+(RFC 8439): a 16-word state (constants, 8 key words, counter, 3 nonce words), ten
+double rounds. `random_init()` seeds it once from boot timing jitter via
+`arch_entropy_sample()` (`rdtsc` on i386, `rdtime` on riscv64), and `random_state_bytes()`
+**rekeys after every request**, so an attacker who learns the current state cannot run
+the generator backwards to recover earlier output (backtracking resistance).
+
+It is best-effort, and the header says so: no entropy accounting, no blocking, no
+hardware TRNG. `getrandom(2)` caps one request at 4096 bytes. Consumers include
+`AT_RANDOM` on the initial stack, the TCP initial sequence number, DNS query ids and the
+stack-ASLR offset.
+
+# What Is Not Implemented
+
+<Table
+  data={{
+    headers: [{ content: "Missing" }, { content: "Consequence" }],
+    rows: [
+      ["KASLR", "The kernel is linked at a fixed virtual base on both ports"],
+      ["SMAP / SMEP", "i386 has neither; riscv64 has SUM as a data-access guard but no S-mode execute protection, and the copy helpers are the only bracketed windows"],
+      ["IOMMU", "A DMA-capable device can reach any physical address; a device capability plus a buffer is already enough authority to program it"],
+      ["ACLs, capabilities, supplementary groups", "Unix owner/group/other bits only, with a single gid and a root bypass"],
+      ["Per-service permissions", "Any client may open a published service endpoint (mode ALL); publishing is root-only"],
+      ["Password/login", "uid 0 is whatever init starts as; there is no authentication"],
+      ["seccomp / sandboxing", "A process keeps every right its uid and descriptors give it"],
+      ["Full ASLR / PIE", "Only the stack moves; the image, heap and mmap area are deterministic"],
+      ["W^X for user mappings on i386", "No NX bit; read-only code is the best the loader can do"],
+      ["Robust futexes", "A process dying while holding a lock leaves it locked"],
+    ],
+  }}
+/>
+
+# Related Pages
+
+- [Paging & Virtual Memory](/memory/paging-and-vmm/) - the page-table walk behind user-pointer validation.
+- [VFS, Objects and File Descriptors](/fs/vfs/) - permissions and the descriptor layer.
+- [Objects and IPC](/ipc/objects-and-ipc/) - owner/mode access and capability transfer.
+- [The riscv64 port](/arch/arch-riscv64/) - SUM, sstatus.FS and the direct-map lockdown.
+- [System Calls](/abi/syscalls/) - the negative-errno convention in the ABI.

@@ -278,14 +278,22 @@ Now that MUPIX is running, the best order to explore the code is:
     headers: [{ content: "Page" }, { content: "What it covers" }],
     rows: [
       ["arch-i386", "The i386 boot sequence — from Multiboot handoff to kernel main"],
+      ["arch-riscv64", "The RISC-V port — OpenSBI, Sv39, traps, SBI timer, HSM SMP and virtio"],
       ["adding-an-arch", "How the arch layer is structured, with i386 and riscv64 as examples"],
       ["paging-and-vmm", "How the higher-half direct map and per-process address spaces work"],
       ["kernel-mm", "Physical memory manager, heap allocator, and VMM"],
       ["multitasking", "Processes, threads, clone/futex, the SMP scheduler and context switching"],
+      ["threads-and-futex", "The process/thread split, clone flags, TLS, exit_group and futex internals"],
+      ["objects-and-ipc", "The object manager, endpoints, capability transfer, shared memory and pipes"],
       ["syscalls", "How user programs communicate with the kernel"],
       ["filesystem", "The MUPIXFS initrd format"],
       ["vfs", "Mounts, inodes, files, objects and descriptors"],
       ["fat32", "The block layer, ATA/virtio-blk and the FAT32 driver"],
+      ["networking", "Ethernet, ARP, IPv4, ICMP, UDP, DNS, TCP and the network server"],
+      ["ring3-servers", "The console, block, filesystem, network, process and display servers"],
+      ["hardening", "Credentials, DAC, user-pointer validation, fault handling, CSPRNG, ASLR, canaries, W^X"],
+      ["musl-on-mupix", "The musl port, its syscall mapping and its patches"],
+      ["abi-and-examples", "The SDK contract, staging and external build commands"],
     ],
   }}
 />

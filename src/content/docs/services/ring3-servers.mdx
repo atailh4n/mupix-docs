@@ -1,0 +1,237 @@
+---
+title: "Ring-3 Servers"
+description: "The user-space servers of MUPIX - console, block, filesystem, network, process and display - what each owns, which protocol header defines it, how the shell starts it, the device capabilities (MMIO, port I/O, DMA) that make ring-3 drivers possible, and the discovery gaps that remain."
+updatedAt: 2026-12-15
+---
+
+import Table from '../../../components/DocTable.astro';
+import Feedback from '../../../components/DocFeedback.astro';
+import Accordion from '../../../components/DocAccordion.astro';
+
+MUPIX keeps mechanisms in the kernel and moves device and policy work into ordinary
+ring-3 processes. The kernel still owns scheduling, address spaces, page tables and
+the object manager; a server owns a device window or a volume and speaks a protocol
+over an endpoint. This page catalogs the servers, their protocols, their startup, and
+the capability machinery that lets a user process drive hardware.
+
+# How Servers Are Started
+
+The boot path creates only `init`; `init` execs `shell`; the shell starts the servers
+in `user/shell/shell.c`:
+
+1. **console** first: create two endpoints, fork `consrv`, then `dup2` the client ends
+   onto 0/1/2. From then on every program talks to the console over IPC.
+2. **block**: create an endpoint, fork/exec `blksrv`, wait for its ready byte.
+3. **filesystem**: only if the block server is up -- `fssrv` mounts the volume the
+   block server owns.
+4. **network**: `netsrv`.
+5. **process**: `procsrv`.
+
+The display server is different: `dispsrv` starts only in the display demo
+(`CONFIG_DISPLAY_DEMO`, `make ENABLE_DISPLAY_DEMO=1`), when the shell inherited the
+display capability as fd 3 from `init`; it takes over the session and powers off when
+its client exits. A normal boot never starts it.
+
+Servers that need a dependent resource report readiness by writing one `'R'` byte on a
+CLOEXEC pipe. The shell waits for it (non-blocking, once per tick, 500 ticks = 5 s) before
+installing the client end or starting the next server. This fixed a real boot bug: `fssrv`
+used to start before `blksrv` had published its endpoint and mounted nothing. EOF on the
+pipe means the server exited; a wedged server costs a timeout, not a hang.
+
+<Feedback
+  icon
+  variant="info"
+  title="fork/exec before dup2"
+  description="The console server is forked and exec'd BEFORE the shell replaces 0/1/2, because consrv must inherit the real console on those descriptors. It keeps them for its lifetime and never uses them with endpoint operations. The shell keeps CLOEXEC duplicates of the real console as a fallback in case the server dies."
+/>
+
+# The Servers
+
+<Table
+  data={{
+    headers: [
+      { content: "Server" },
+      { content: "Owns" },
+      { content: "Protocol" },
+      { content: "Published as" },
+    ],
+    rows: [
+      [
+        "consrv",
+        "The real console (0/1/2): output endpoint + input endpoint, with an input child process",
+        "kernel/ipc.h message layout (word0 length, payload words 1..3); endpoint read/write",
+        "not named -- it owns fds 0/1/2",
+      ],
+      [
+        "blksrv",
+        "One block device capability (ATA port I/O on i386, virtio-blk MMIO on riscv64)",
+        "libc/include/block_ipc.h",
+        "/services/block",
+      ],
+      [
+        "fssrv",
+        "A FAT32 volume reached through the block server; the FAT32 core runs in the server",
+        "libc/include/fs_ipc.h",
+        "/services/fs",
+      ],
+      [
+        "netsrv",
+        "A virtio-net device capability and the IPv4 stack (the kernel/net sources)",
+        "libc/include/net_ipc.h",
+        "/services/net",
+      ],
+      [
+        "procsrv",
+        "Process-management policy over the kernel's kill/proc_list primitives",
+        "libc/include/proc_ipc.h",
+        "/services/proc",
+      ],
+      [
+        "dispsrv",
+        "The framebuffer through the display capability (fd 3 inherited from init), composited with its own text terminal",
+        "libc/include/display.h + user/displib/disp_protocol.h",
+        "display demo only",
+      ],
+    ],
+  }}
+/>
+
+## Console
+
+The console is not a named service; it is the descriptor convention every program
+already uses. `consrv` receives two server-side endpoint fds as arguments. A `write(1,
+...)` is an endpoint send of `{length, payload}`; a `read(0, ...)` is an endpoint
+receive. Two endpoints -- one per direction -- exist because with synchronous
+rendezvous IPC a single shared endpoint has two receivers on the server side (the
+parent and its input child) plus the client, so a key could be delivered to the parent
+and deadlock against the client's own echo. The input child reads the real console and
+sends one KEY message per key.
+
+## Block, Filesystem, Network, Process
+
+These four share one shape: a server endpoint, a client library, and a request/reply
+protocol using `send`/`recv` (not `call`/`reply`) because a capability must travel with
+the request.
+
+<Table
+  data={{
+    headers: [{ content: "Protocol" }, { content: "Request" }, { content: "Reply" }, { content: "Capability" }],
+    rows: [
+      [
+        "block_ipc.h",
+        "{op, lba_hi, lba_lo, count}",
+        "{status, bytes, value0, value1}",
+        "The data buffer: a DMA buffer for READ/WRITE (virtio-blk needs its physical address), -1 for QUERY",
+      ],
+      [
+        "fs_ipc.h",
+        "{op, arg0, arg1, arg2}",
+        "{status, value0, value1, 0}",
+        "One shared page carrying paths, file data or result structs",
+      ],
+      [
+        "net_ipc.h",
+        "{op, arg0, arg1, arg2}",
+        "{status, value0, value1, 0}",
+        "One shared page carrying names, bytes to send, or received bytes",
+      ],
+      [
+        "proc_ipc.h",
+        "{op, arg0, arg1, arg2}",
+        "{status, value0, value1, 0}",
+        "The PROCLIST result page",
+      ],
+    ],
+  }}
+/>
+
+A client library (`blockclient.h`, `fsclient.h`, `netclient.h`, `procclient.h`) hides
+the protocol: on first use it opens the service by name, allocates its shared buffer
+(`shm_create` for fs/net/proc; `dma_create` for block, whose buffer the device DMAs),
+maps it, and reuses both for every request. The endpoint stays open for the process
+lifetime.
+
+<Accordion title="What each server actually does with its device">
+
+- **blksrv** opens a block device capability and performs the I/O itself with
+  `user/blksrv/ata.c` (i386, port I/O) or `user/blksrv/virtio_blk.c` (riscv64, MMIO).
+  It prefers a secondary disk (`hdc`/`hdb`/`hda`/`hdd`, or `vdb`/`vda`) so the kernel's
+  `/disk` mount keeps its own driver and queue. With no device it still serves the
+  endpoint and answers `-ENODEV`.
+- **fssrv** discovers the block server by name, mounts the FAT32 volume with the real
+  FAT32 core compiled into the process, and keeps a 32-entry server file table. Open
+  files are small integers in that table, never the server's own descriptors; each
+  read/write re-opens the FAT32 cursor at the recorded offset.
+- **netsrv** prefers `/devices/virtio-net1` over `virtio-net` so it does not fight the
+  kernel driver if one is running, owns the virtio queues, and runs the same
+  `kernel/net` sources. On i386 it cannot drive virtio-pci from ring 3 (no PCI config
+  space) and exits after one line; the kernel stack remains.
+- **procsrv** is policy: the kernel keeps the scheduler mechanics (task list,
+  `exit_requested`, run queues) and the server offers `PROCLIST`, `PROCINFO` and `KILL`
+  to `ps` and `kill`. It runs as root in a normal boot, so the kernel's permission check
+  applies to the *server*, not to the client that asked it -- passing client credentials
+  through IPC is future work.
+
+</Accordion>
+
+# Device Capabilities
+
+A ring-3 driver needs authority over hardware. MUPIX grants it as an object capability, not as a raw address:
+
+- At boot every driver registers its window with `device_register()`: an MMIO range,
+  an x86 I/O port range, or both, plus an IRQ number.
+- After `object_init()`, `device_init()` creates one object per window, owned by uid 0
+  with mode 0, and names it `/devices/<name>` (`hda`, `vda`, `virtio-net`, ...).
+- A process opens it with `device_open(name, access)` or receives the handle over IPC.
+  The handle grant is the authority.
+
+<Table
+  data={{
+    headers: [{ content: "Syscall" }, { content: "Needs" }, { content: "Effect" }],
+    rows: [
+      ["76 mmio_map(dev_fd, vaddr)", "READ|WRITE", "Maps the MMIO window at a page-aligned address inside the 256 MiB user/device MMIO area (0xA0000000 on i386, 0x3F00000000 on riscv64), as an uncached VMA where the arch can express it"],
+      ["77 io_in(dev_fd, port, width)", "READ", "Reads 1/2/4 port bytes, range-checked against the recorded window (riscv64: -ENODEV)"],
+      ["78 io_out(dev_fd, port, value, width)", "WRITE", "Writes 1/2/4 port bytes (riscv64: -ENODEV)"],
+      ["79 dma_create(size)", "root", "A shm object flagged DMA, with a physical-address query"],
+      ["80 dma_phys(dma_fd)", "READ|WRITE", "First physical frame of a DMA buffer; refuses plain shm"],
+      ["81 device_open(name, access)", "--", "Resolves /devices/<name> with the caller's uid"],
+    ],
+  }}
+/>
+
+<Feedback
+  icon
+  variant="warning"
+  title="A device capability is real authority"
+  description="There is no IOMMU: a process holding a device handle and a DMA buffer can program the device to touch any physical address the bus can reach. That is why DMA creation is root-only and why dma_phys is restricted to DMA-flagged buffers -- but once granted, the capability is the trust boundary. IRQs are registered in the device description but no ring-3 interrupt delivery exists yet."
+/>
+
+# Discovery Today and What Remains
+
+The `/services` namespace replaced the old fixed-descriptor ABI (fds 7/8/9/10). Clients now call `service_open('block', ...)` and friends; the shell's copies of the client ends are shell-private and marked `FD_CLOEXEC`, so children no longer inherit them.
+
+What is still imperfect, and documented as such in `kernel/include/kernel/service.h`:
+
+<Table
+  data={{
+    headers: [{ content: "Gap" }, { content: "Detail" }],
+    rows: [
+      ["Console is still fd-based", "consrv owns 0/1/2 by design; there is no /services/console endpoint clients open by name"],
+      ["No per-service modes", "An endpoint is owned by its creator with mode ALL, so every client may open it. Directory modes are not enforced while walking a path either"],
+      ["Publishing is root-only", "Any server running as non-root cannot publish a service"],
+      ["Untagged replies", "The endpoint is a rendezvous; nothing tags a reply with its requester, so clients sharing one endpoint must not run concurrently"],
+      ["No supervision", "The shell starts the servers once; a crashed server is not restarted, and init itself never respawns the shell"],
+      ["Inherited ready pipes", "Readiness is a one-byte pipe protocol, not part of the service namespace"],
+    ],
+  }}
+/>
+
+The direction is a capability-based service model: publish endpoint names with per-service access, pass client credentials where policy needs them, and eventually move server startup out of the shell. `sdk/ABI.md` section 6.11 tracks the contracts.
+
+# Related Pages
+
+- [Objects and IPC](/ipc/objects-and-ipc/) - endpoints, capability transfer, shared memory and pipes.
+- [Networking](/net/networking/) - the network stack inside and outside `netsrv`.
+- [musl on MUPIX](/userspace/musl-on-mupix/) - the other userland stack.
+- [Security and Hardening](/security/hardening/) - the access model around device and service capabilities.
+- [User Space: init, servers and shell](/userspace/init-and-shell/) - the boot path into the shell.

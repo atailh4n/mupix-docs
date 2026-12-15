@@ -1,0 +1,388 @@
+---
+title: "riscv64 Architecture: OpenSBI to Kernel Main"
+description: "The RISC-V port of MUPIX: the OpenSBI hand-off, the 0x80200000 bootstrap stub and Sv39 higher half, device-tree driven hardware discovery, the trap frame and sscratch invariant, the SBI timer, multi-hart bring-up through HSM, virtio transports, the embedded initrd and the musl userland."
+updatedAt: 2026-12-15
+---
+
+import Table from '../../../components/DocTable.astro';
+import Feedback from '../../../components/DocFeedback.astro';
+import Accordion from '../../../components/DocAccordion.astro';
+
+MUPIX has two real ports. The i386 port is the reference platform; riscv64 is the port
+that proved the generic kernel really is architecture-independent, and it is the only
+one that runs musl. This page follows the riscv64 boot from the moment OpenSBI enters
+S-mode to `kernel_main()`, and then describes the pieces that are specific to the port:
+traps, the timer, SMP, the device tree and the virtio drivers.
+
+The [i386 page](/arch/arch-i386/) describes the parallel design on x86; many sections
+here have a direct counterpart there.
+
+# What Gets Built Here
+
+<Table
+  data={{
+    headers: [{ content: "File" }, { content: "Role" }],
+    rows: [
+      [
+        "arch/riscv64/boot/head.S",
+        "Entry at 0x80200000, boot-hart election, bootstrap Sv39 root, hand-off to the higher half, AP entry stub",
+      ],
+      ["arch/riscv64/linker.ld", "Identity-linked boot region, higher-half kernel at 0xFFFFFFFF80000000, physical load addresses"],
+      ["arch/riscv64/kernel/main.c", "riscv64_main(): FDT, memory map, device/probe ordering, scheduler, timer, SMP, kernel_main"],
+      ["arch/riscv64/kernel/paging.c", "The final Sv39 tables, direct map, user address spaces, user-pointer validation"],
+      ["arch/riscv64/kernel/trap_entry.S + trap.c", "Supervisor trap entry/exit, the frame, syscall glue, FPU switching, fault policy"],
+      ["arch/riscv64/kernel/sbi.c", "The SBI ecall wrapper: console, timer, HSM, SRST, extension probing"],
+      ["arch/riscv64/kernel/timer.c", "The 100 Hz S-mode timer on top of rdtime + sbi_set_timer"],
+      ["arch/riscv64/kernel/smp.c", "Hart mapping from /cpus and AP bring-up through SBI HSM"],
+      ["arch/riscv64/drivers/virtio_mmio.c", "The virtio-mmio transport (legacy v1 and modern v2), polled"],
+      ["arch/riscv64/drivers/virtio_blk.c, virtio_input.c, virtio_net.c, virtio_gpu.c", "The device front ends"],
+      ["arch/riscv64/drivers/pci.c", "PCIe ECAM access from the device tree"],
+      ["arch/riscv64/kernel/percpu.c", "tp as the per-CPU pointer and the explicit hartid-to-CPU-index table"],
+      ["arch/riscv64/kernel/console.c", "The SBI or virtio-gpu console backend"],
+      ["arch/riscv64/kernel/task.c + elf64.c", "Kernel/user tasks, clone, execve and the ELF64 loader"],
+    ],
+  }}
+/>
+
+# OpenSBI and the Hand-off Contract
+
+On QEMU's `virt` machine the firmware is OpenSBI. It runs in M-mode, owns the
+machine-level control (machine CSRs, the physical timer the S-mode kernel cannot
+program directly, PMP) and finally enters the payload in **S-mode** with:
+
+<Table
+  data={{
+    headers: [{ content: "Register" }, { content: "Value" }],
+    rows: [
+      ["pc", "0x80200000 (QEMU virt's fixed payload address)"],
+      ["a0", "hart id of the boot hart"],
+      ["a1", "physical address of the device tree blob (DTB)"],
+      ["satp", "0: paging is off"],
+      ["sstatus.SIE", "0: interrupts are disabled"],
+      ["tp", "reserved for the supervisor (the kernel owns it in S-mode)"],
+    ],
+  }}
+/>
+
+<Feedback
+  icon
+  variant="info"
+  title="Why the hart id is not assumed to be 0"
+  description="OpenSBI may pick any hart as the cold-boot hart: with -smp 4 on QEMU it boots hart 2. head.S therefore elects the first hart to arrive with an atomic swap on boot_lock and parks the rest; the boot hart becomes CPU index 0 only later, by choice of the kernel, never because hartid == index."
+/>
+
+# The 0x80200000 Stub
+
+`_start` in `head.S` is the only code linked at the physical address. It runs with
+paging off, so every address it touches is physical:
+
+```asm
+_start:
+    la      t0, boot_lock
+    li      t1, 1
+    amoswap.d t2, t1, (t0)
+    bnez    t2, .Lpark          /* one hart runs, the others wait in wfi */
+
+    la      sp, boot_stack_top
+    andi    sp, sp, -16
+```
+
+It then builds a **two-entry Sv39 root** in `boot_root` (a 4 KiB page in `.boot.data`):
+
+- `root[2]`: identity mapping of `[0x80000000, 0xC0000000)` as a 1 GiB leaf with
+  `R+W+X`, so the instruction after `csrw satp` is still fetchable.
+- `root[258]`: the direct map of RAM at `0xFFFFFFC080000000`, also `R+W+X` for the
+  hand-off.
+- one extra 1 GiB direct-map leaf covering the DTB, because OpenSBI can place the DTB
+  high in RAM when there is more than a gigabyte, and both `paging_init()` and the
+  memory-map builder read it through the direct map before the final tables exist.
+
+Then `satp` is loaded and the stub jumps to the direct-map alias of the higher half:
+
+```asm
+    la      a3, _start            /* boot region physical base */
+    la      a4, ap_boot_params     /* AP parameter table */
+    la      a5, ap_entry_stub      /* HSM start address */
+    la      a2, __boot_end         /* physical load address of the kernel image */
+    li      t0, 0xFFFFFFC000000000
+    add     t0, t0, a2
+    jr      t0
+```
+
+<Feedback
+  icon
+  variant="warning"
+  title="Why hop through the direct map"
+  description="On QEMU 11.1.3 with OpenSBI 1.8.1, jumping straight to a not-yet-translated higher-half virtual address right after csrw satp raised a page fault even though the tables were correct (verified with info mem and a debugger walk); the same access succeeded once the switch had settled. The direct-map hop gives the final switch a working translation to run from. head.S documents this."
+/>
+
+`higher_half_entry` clears `.bss` between the linker bounds, loads the 64 KiB boot stack
+and calls `riscv64_main(hartid, dtb, kernel_phys_base, boot_base, ap_params, ap_stub)`.
+Registers `a0`/`a1` are the OpenSBI values; `a2`-`a5` are the stub's hand-off values.
+
+# Sv39 and the Higher Half
+
+The kernel is linked at `0xFFFFFFFF80000000` (Sv39's kernel region, root index 510)
+and loaded physically right after the boot stub:
+
+<Table
+  data={{
+    headers: [{ content: "Region" }, { content: "Address" }],
+    rows: [
+      ["Boot stub / bootstrap tables", "0x80200000 (identity, .text.boot + .boot.data)"],
+      ["Kernel image (virtual)", "0xFFFFFFFF80000000"],
+      ["Kernel image (physical)", "__boot_end, i.e. just above the stub"],
+      ["Direct map", "0xFFFFFFC000000000 + physical (root index 258 upward)"],
+      ["User space", "below 0x4000000000 (256 GiB, the lower Sv39 half)"],
+    ],
+  }}
+/>
+
+The linker script gives every higher-half section an `AT()` physical address:
+
+```text
+KERNEL_VIRT_BASE = 0xFFFFFFFF80000000;
+KERNEL_PHYS_BASE = 0x80200000;
+
+.text : AT(ADDR(.text) - KERNEL_VIRT_BASE + __boot_end) ALIGN(4096) { ... }
+```
+
+`paging_init()` (in `arch/riscv64/kernel/paging.c`) builds the final root from scratch
+with a bump allocator over RAM above the kernel image and below the DTB:
+
+- the direct map: one 1 GiB leaf per gigabyte of `/memory`, `R+W`, no `U`;
+- the kernel image: `.text` `R+X`, `.rodata` `R`, `.data`/`.bss` `R+W`;
+- device windows from the device tree (`ns16550a`, PLIC, CLINT/ACLINT, RTC, every
+  virtio-mmio slot), `R+W`;
+- the boot region as `R+X` so a starting hart can fetch the instruction after its own
+  `csrw satp`.
+
+The bootstrap identity leaf is deliberately absent from the final root. A global in
+`.data` is read once through the identity map and once through the direct map before the
+switch (`check_direct_map()`), then `satp` is written and `sfence.vma` runs.
+
+`paging_lock_down()` is called as soon as the kernel executes from the higher half: the
+direct-map leaves were executable only during the hand-off, and lose `X` there. This is
+the port's W^X step for the direct map.
+
+<Feedback
+  icon
+  variant="info"
+  title="A/D bits are set in software"
+  description="Sv39 implementations either update the accessed/dirty bits in hardware (Svadu) or fault when they are clear (Svade). QEMU advertises Svadu, but real cores commonly fault, so every leaf MUPIX creates has A and D set from the start. That is always safe: hardware that manages A/D simply keeps them set."
+/>
+
+# Device-tree Driven Hardware Discovery
+
+There is no PCI config mechanism, no ACPI and no Multiboot on RISC-V: the DTB is the
+hardware description. `kernel/fdt.c` is a small flattened-device-tree reader, and
+`riscv64_main()` uses it for the memory map:
+
+- `/memory` `reg` entries become usable RAM regions;
+- `/reserved-memory` children become reserved ranges when the node exists (QEMU's virt
+  DTB has none, so the kernel reserves conservatively instead);
+- everything below the kernel image is reserved as OpenSBI plus the boot stub;
+- the kernel image, the page-table arena and the live DTB are reserved explicitly.
+
+The timebase comes from `/cpus/timebase-frequency` (10 MHz on QEMU, with a fallback
+constant), and the network address is taken from `/chosen/bootargs` tokens
+`ip=a.b.c.d/prefix`, `gw=a.b.c.d`, `dns=a.b.c.d` (defaults are QEMU user-net's
+10.0.2.15/24, gateway 10.0.2.2, DNS 10.0.2.3).
+
+# The Trap Frame and the sscratch Invariant
+
+`stvec` is programmed in direct mode: one 4-byte aligned stub per hart, indexed by CPU
+index through `trap_entry_table`. A trap saves every general-purpose register except
+`x0`, plus `sepc`, `sstatus`, `scause` and `stval`, into a 288-byte `struct trap_frame`
+on the kernel stack. The offsets are shared macros, and static assertions compare the
+struct layout with the assembly constants.
+
+The subtle part is `tp`. In S-mode it is the per-CPU pointer; in U-mode it belongs to
+the user thread (TLS). A trap from U has to restore the kernel `tp` before any C code
+runs, and at that point no GPR is free. The solution is the same as Linux's RISC-V
+entry:
+
+```asm
+    csrrw   t0, sscratch, t0
+    bnez    t0, .Lfrom_u        /* sscratch was the kernel stack pointer */
+
+    /* from S-mode: sscratch is zero, undo the swap, t0 is intact */
+    csrrw   t0, sscratch, t0
+```
+
+The invariant is:
+
+- in U-mode, `sscratch` holds the task's kernel stack pointer;
+- in S-mode, `sscratch` is **zero** (except for the few instructions before `sret`).
+
+The swap itself is the from-user test, so no register is ever clobbered and no stack is
+needed to discover that a stack must be switched to. After the frame is built, the U-mode
+path reloads `tp` from `cpu_by_index[n]`; each stub has its own CPU index baked into the
+instruction stream.
+
+<Accordion title="Syscall ABI and exit paths">
+
+A syscall is `ecall` from U-mode: number in `a7`, arguments in `a0`..`a5`, result in
+`a0`. `trap_dispatch()` builds the six-word argument array, calls the generic
+`syscall_dispatch()`, stores the result, advances `sepc` by 4 (the `ecall` encoding is
+always 4 bytes on RV64GC) and returns. The saved frame is published through
+`current->user_regs` only around `fork`/`clone`, because it borrows the kernel stack and
+a non-returning syscall would leave a stale pointer for the reaper.
+
+After a syscall returns, a thread of a process that called `exit_group()` is retired at
+this safe point (`exit_requested`). A page fault or any other exception from U-mode kills
+only that task through `user_task_abort()`; the same fault from S-mode prints the frame
+and panics. The `ebreak` handler is recoverable: it decodes the compressed/32-bit
+instruction length from the low bits and skips it.
+
+</Accordion>
+
+<Accordion title="Lazy floating-point switching">
+
+The kernel is built for `lp64` and never executes an FP instruction. On trap entry from
+U-mode the hardware's `sstatus.FS` says whether the task's FP registers are Dirty: they
+are saved into the thread's `fpu_state` and `FS` is turned **Off** for the kernel. Just
+before `sret`, `fpu_restore_user()` loads the saved context (or leaves a fresh task in
+Initial state). This is the riscv64 counterpart of i386's lazy `#NM`/FXSAVE scheme.
+
+</Accordion>
+
+# The SBI Timer
+
+OpenSBI owns `mtimecmp` in M-mode, so the S-mode kernel reads the counter with
+`rdtime` and asks for the next interrupt through `sbi_set_timer()`:
+
+```c
+static void timer_arm(void)
+{
+    sbi_set_timer(read_time() + timebase / TIMER_HZ);  /* 100 Hz */
+}
+```
+
+`timer_init()` probes `rdtime` first: the CSR is only legal in S-mode when
+`mcounteren.TM` is set. If it traps, the illegal-instruction handler
+(`timer_handle_illegal()`) marks time as unavailable, and `timer_enable()` falls back to
+a counted loop and shuts down instead of pretending to tick.
+
+The tick handler re-arms **before** calling `sched_tick()`, because the scheduler may
+switch away and the tail of the handler would not run until the task is resumed much
+later, leaving the timer dead. Every hart arms its own timer (`timer_hart_start()`), and
+the global tick counter counts interrupts, not wall time: `time_note_tick_counter()`
+anchors the monotonic clock to `rdtime`.
+
+# Multi-hart Bring-up through SBI HSM
+
+Harts are mapped from `/cpus`: every child whose `status` is `okay` (or missing) is
+enabled, the boot hart becomes CPU index 0, and the rest fill 1..n-1 in device-tree
+order. The mapping is an explicit table, never `hartid == index`.
+
+`SBI HSM hart_start(hartid, start_addr, opaque)` enters S-mode with paging off, `satp = 0`,
+interrupts off and `a0 = hartid`. The AP lands in `ap_entry_stub` at its identity address:
+
+1. bounds-check the hart id and index the 32-byte parameter table;
+2. read `{satp, stack top, C entry}` for this hart;
+3. write `satp`, `sfence.vma`, `fence.i`;
+4. switch to the hart's static 32 KiB stack and jump to the higher-half `ap_entry()`.
+
+`ap_entry()` installs `tp`, zeroes `sscratch`, sets `stvec`, tracks the page directory,
+enables `SSIE`/`STIE`, arms the timer, releases `online` and enters `sched_ap_start()`.
+The BSP waits for that flag with a bounded `rdtime` deadline (one second).
+
+<Feedback
+  icon
+  variant="info"
+  title="No IPIs yet"
+  description="SSIP (the software-interrupt bit) is enabled on the APs, but nothing sends IPIs: like the i386 port, cross-CPU wakeups ride on each hart's timer tick, which rescans the run queue. That is simple and correct while the timer is always armed, and it is the main thing an interrupt-driven design would replace."
+/>
+
+# Virtio Devices
+
+The virtio-mmio transport (`drivers/virtio_mmio.c`) is polled and implements both the
+legacy (version 1) register layout and the modern (version 2) one. QEMU reports version 1
+for `virtio-blk-device` by default, and version 2 with
+`virtio-mmio.force-legacy=false`. Ordering between the rings in normal memory and the
+device is explicit RISC-V fences (`fence rw, rw`) at every point the virtio spec requires
+a barrier.
+
+<Table
+  data={{
+    headers: [{ content: "Device" }, { content: "Transport" }, { content: "Notes" }],
+    rows: [
+      [
+        "Block (vda, vdb, ...)",
+        "virtio-mmio",
+        "One request outstanding, a 3-descriptor chain (header, data, status), chunked at 64 sectors",
+      ],
+      [
+        "Network",
+        "virtio-pci if a PCI function exists, else virtio-mmio",
+        "Every net window is published as /devices/virtio-net; the kernel drives one when CONFIG_KERNEL_NET",
+      ],
+      ["Keyboard", "virtio-mmio", "16 pre-posted event buffers, polled; the console drains it; PLIC not wired"],
+      ["GPU", "virtio-pci", "Control queue for 2D resource, scanout and flush; text console moves to the framebuffer"],
+      ["PCIe", "ECAM from the DTB", "pci-host-ecam-generic: config space, bus-range and BAR windows from ranges"],
+    ],
+  }}
+/>
+
+The PCIe ECAM is mapped with `paging_map_mmio()` **before** `pmm_init()`: the boot
+page-table arena may only be extended while the PMM does not own that memory yet. The
+same ordering applies to the virtio-gpu and virtio-net BARs, which is why
+`riscv64_main()` probes PCI and maps those windows early and only brings the devices up
+after the PMM exists.
+
+<Feedback
+  icon
+  variant="warning"
+  title="No PLIC interrupts, no cacheability control"
+  description="Every device is polled: the PLIC window is mapped but no IRQ is routed. And rv64gc has no Svpbmt, so MMIO is mapped as normal cacheable memory by the page tables; QEMU does not model cacheability, and a real platform would use PMAs. Both are documented limitations of the port, not hidden behavior."
+/>
+
+# The Embedded Initrd
+
+On riscv64 there is no bootloader module to pass an initrd in a register. The Makefile
+packs `mupixfs.img` from the data files and the riscv64 userland, then embeds the bytes
+as a const array:
+
+```make
+$(BUILD_MK) $@ $(R64_INITRD_FILES) $(BUILD_USER) $(R64_EXTRA_INITRD)
+```
+
+`xxd -i` emits the byte array, and a `sed` pass renames the symbols and moves the array
+into `.rodata.embedded_initrd`, which the linker folds into `.rodata`: a read-only
+higher-half mapping. `mupixfs_init()` requires exactly that, because the filesystem
+stores pointers into the image and the VFS adapter reads them directly. The
+`R64_EXTRA_INITRD` variable is how the musl port adds its example binaries to the same
+image (see [musl on MUPIX](/userspace/musl-on-mupix/)).
+
+# The Userland
+
+The riscv64 userland is the same C sources as i386, built RV64GC with the `lp64d` ABI:
+ELF64, `user/user64.ld`, a `tp`-based TLS the architecture makes possible. The musl
+overlay is riscv64-only. `task.c` and `elf64.c` own clone, execve and the ELF64 loader;
+`paging_create_user_dir()` shares only root entries 256..511 (the kernel half) with the
+kernel root, so user address spaces are Sv39's lower 256 GiB.
+
+# What Is Still Missing
+
+<Table
+  data={{
+    headers: [{ content: "Limitation" }, { content: "Detail" }],
+    rows: [
+      ["Interrupt-driven devices", "No PLIC wiring; virtio, UART input and timers are polled"],
+      ["Svpbmt / device cacheability", "MMIO is mapped as normal memory in the page tables"],
+      ["PMM span", "The static bitmap describes 1 GiB of managed span; RAM above is reported unmanaged"],
+      ["Harts", "MAX_CPUS = MAX_HARTS = 8"],
+      ["KASLR", "The kernel is linked at a fixed virtual base"],
+      ["Boot-path canary", "Code before the rdtime probe runs with a zero stack guard (documented in main.c)"],
+    ],
+  }}
+/>
+
+# What Comes Next
+
+The [i386 architecture page](/arch/arch-i386/) shows the same boot stages on x86. From
+here, [Paging & Virtual Memory](/memory/paging-and-vmm/) covers the address-space
+contract both ports implement, [Threads & Futexes](/tasking/threads-and-futex/) explains
+why `tp` matters, and [Networking](/net/networking/) covers what the virtio-net device
+feeds.

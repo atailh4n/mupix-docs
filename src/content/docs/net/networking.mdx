@@ -1,0 +1,229 @@
+---
+title: "Networking"
+description: "The MUPIX IPv4 stack: virtio-net drivers on both architectures, Ethernet/ARP/IPv4/ICMP/UDP/DNS/TCP and their validation rules, the ring-3 network server, the temporary net_* syscalls behind ping and httpget, and what is still missing."
+updatedAt: 2026-12-15
+---
+
+import Table from '../../../components/DocTable.astro';
+import Feedback from '../../../components/DocFeedback.astro';
+import Accordion from '../../../components/DocAccordion.astro';
+
+MUPIX has a small but real IPv4 stack, not just a ping hack. The same C sources
+(`kernel/net/`) run in two places: inside the kernel behind a temporary syscall interface,
+and unchanged inside the ring-3 network server `netsrv` on riscv64. This page describes
+the layering, the drivers, the validation each layer performs, and the limits that come
+with a first implementation.
+
+# Layering
+
+```
+virtio-net driver (kernel or netsrv)
+    │  net_receive(dev, frame, len)
+    ▼
+Ethernet II ──┬─▶ ARP
+              └─▶ IPv4 ──┬─▶ ICMP
+                         ├─▶ UDP ──▶ DNS
+                         └─▶ TCP
+```
+
+A driver fills a `netdev_t` (MAC, IP, netmask, gateway, `send` and optional `poll`
+callbacks), registers it with `net_register()` and hands every received Ethernet frame
+to `net_receive()`. The stack never blocks the driver: waiting for an ARP or ICMP reply is
+a bounded loop that keeps calling `net_poll()` until the answer arrives or the deadline
+passes. That is the only possible model with polled devices and no network interrupts.
+
+IPv4 addresses are host-order 32-bit values built with `NET_IP4(a,b,c,d)`, so
+`10.0.2.15` is `0x0a00020f`. On the wire they are big-endian; every accessor in the stack
+converts explicitly and never relies on host endianness.
+
+<Feedback
+  icon
+  variant="danger"
+  title="No length field is trusted"
+  description="Every parser receives the real frame length and checks each header field against it before dereferencing: Ethernet type offsets, IPv4 total length and IHL, TCP data offset, UDP length, DNS compression pointers. The receive path never reads past the bytes the driver actually delivered."
+/>
+
+# The Drivers
+
+<Table
+  data={{
+    headers: [{ content: "Where" }, { content: "Transport" }, { content: "Who drives it" }],
+    rows: [
+      [
+        "i386",
+        "virtio-pci (kernel/virtio/virtio_net.c)",
+        "The kernel: CONFIG_KERNEL_NET defaults to 1 because ring 3 has no PCI config-space access.",
+      ],
+      [
+        "riscv64",
+        "virtio-pci when a PCI function exists, else virtio-mmio",
+        "The kernel when CONFIG_KERNEL_NET=1; by default the kernel gives the NIC up and netsrv drives it from ring 3.",
+      ],
+    ],
+  }}
+/>
+
+`CONFIG_KERNEL_NET` in `kernel/include/kernel/config.h` encodes the ownership rule: one
+NIC, one driver. On riscv64 the kernel still publishes every net window as
+`/devices/virtio-net` so a ring-3 server can open it, but it does not run the handshake
+or register a netdev. On i386 the transport is virtio-pci and finding the virtio
+capability structures needs PCI configuration space (ports 0xCF8/0xCFC), which ring 3
+does not have: `netsrv` prints one line and exits, and the kernel stack stays. The
+Makefile toggle is `ENABLE_KERNEL_NET=0/1`.
+
+Addresses on both ports default to QEMU user-mode networking: `10.0.2.15/24`, gateway
+`10.0.2.2`, DNS `10.0.2.3`. There is no DHCP client. On riscv64 the DTB `bootargs` can
+override them with `ip=`, `gw=` and `dns=`.
+
+# The Layers and Their Validation Rules
+
+## Ethernet II
+
+14-byte header, type `0x0800` (IPv4) or `0x0806` (ARP). `eth_parse()` copies field by
+field (frames arrive at any alignment) and rejects anything shorter than the header.
+`ethernet_send()` builds the frame in a 1514-byte stack buffer and refuses payloads that
+do not fit.
+
+## ARP
+
+RFC 826 for Ethernet/IPv4 only. The parser rejects any other hardware type, protocol
+type or address size, and the cache is per device: 8 entries, one minute at the 100 Hz
+tick. `arp_resolve()` broadcasts a request and pumps the device, bounded by both a tick
+deadline and a hard iteration count, so it terminates even before the timer exists.
+
+## IPv4
+
+`ipv4_parse()` accepts a packet only when all of these hold:
+
+- version is 4 and `IHL >= 5`;
+- the header fits in the frame;
+- total length is at least the header and at most the real frame length;
+- the header checksum sums to zero;
+- the packet is not a fragment (`MF` clear and fragment offset zero).
+
+There is no reassembly, so a fragmented packet is dropped. `ipv4_send()` sets `DF`
+(don't fragment) and resolves the next hop through ARP: the destination itself when it
+is on-link, the gateway otherwise. TTL is 64 and a static id counter supplies the
+identification field.
+
+## ICMP
+
+Only echo request/reply. Requests addressed to us are answered; replies matching a
+pending `net_ping()` complete it. `net_ping()` is synchronous: arm a small pending
+state, send one echo, pump until the matching reply or the budget expires, and report
+the RTT from the monotonic clock (sub-tick on riscv64 via `rdtime`, one 10 ms tick on
+i386).
+
+## UDP
+
+A fixed table of 16 listening ports, no sockets: a consumer (`udp_bind`) registers a
+callback, sends with `udp_send()` and unbinds when done. The callback runs synchronously
+inside the receive path, so the data pointer is valid only during the call. The checksum
+covers the IPv4 pseudo-header; RFC 768's rule is honored on both sides (a computed zero
+is transmitted as `0xFFFF`, a received zero means "no checksum").
+
+## DNS
+
+A minimal stub resolver (RFC 1035): one question, type A, recursion desired, two
+bounded attempts over an ephemeral UDP port. The parser checks the id, the QR bit and
+the question echo, follows the A/CNAME answer chain, and treats compression pointers as
+hostile input: every pointer must point strictly backwards and stay inside the message,
+with a jump cap on top, so a self-referential pointer can never loop.
+
+## TCP
+
+A client only, one connection at a time, driven by the synchronous API in
+`kernel/net.h`. The header is validated (data offset, checksum over the pseudo-header)
+before use. Sequence comparisons use signed-difference arithmetic, so they stay correct
+across the 32-bit wrap; the ISS comes from the kernel CSPRNG. Accepted in-order data goes
+into an 8 KiB receive ring whose free space is the advertised window. An out-of-order
+segment is dropped and re-ACKed, because there is no reassembly. The retransmission
+timeout is checked inside the API loops, since there is no timer hook: one segment
+outstanding, 1 s RTO, three retries. A peer FIN is a half-close; `TIME_WAIT` is not
+lingered. No window scaling, SACK, timestamps or urgent data.
+
+<Accordion title="The TCP API (and why it is not a socket API)">
+
+```c
+int tcp_connect(uint32_t ip, uint16_t port, uint32_t timeout_ticks);
+int tcp_send(const void *buf, size_t len);
+int tcp_recv(void *buf, size_t max, uint32_t timeout_ticks);
+void tcp_close(void);
+int tcp_state(void);
+```
+
+Every call is synchronous and pumps `net_poll()` itself. There are no threads and no
+background timer, so a reply is only seen while one of these calls runs. A connection is
+kernel-global state, not a descriptor: no port ownership, no `select`, no multiple
+connections.
+
+</Accordion>
+
+# The Ring-3 Network Server
+
+`user/netsrv` is a normal user process. The shell starts it, it opens a virtio-net device
+capability, drives the MMIO queues itself (rings and packet buffers live in one 64 KiB
+`dma_create` region so the device sees real physical addresses), and runs the same
+`kernel/net` sources in its address space. It publishes its endpoint as
+`/services/net`; clients resolve it with `service_open()` through
+`libc/include/netclient.h`.
+
+The protocol is `libc/include/net_ipc.h`: request `{op, arg0, arg1, arg2}` plus one
+capability (a shared page for data), reply `{status, value0, value1}`. Operations are
+`SOCKET BIND CONNECT SEND RECV SENDTO RECVFROM CLOSE RESOLVE PING`; the server keeps a
+small socket table (8 entries) and the TCP stack still allows one stream connection
+(`-EBUSY` for a second). The reply tagging problem is documented: the endpoint is a
+rendezvous and nothing tags a reply with its requester, so clients sharing it must not
+run concurrently.
+
+# The Kernel's Temporary Network Syscalls
+
+Until a socket API exists, the kernel exposes the stack directly:
+
+<Table
+  data={{
+    headers: [{ content: "Number" }, { content: "Call" }, { content: "Used by" }],
+    rows: [
+      ["70", "net_resolve(name, ip_out)", "DNS A lookup"],
+      ["71", "net_ping(ip, seq, rtt_out)", "ICMP echo, synchronous"],
+      ["72", "net_connect(ip, port)", "TCP active open"],
+      ["73", "net_send(buf, len)", "TCP send"],
+      ["74", "net_recv(buf, max, timeout)", "TCP receive"],
+      ["75", "net_disconnect()", "TCP close"],
+    ],
+  }}
+/>
+
+They are marked EXPERIMENTAL and will be replaced, not extended. `ping` and `httpget`
+are the in-tree clients: `ping` takes a dotted literal or resolves a name, `httpget`
+speaks HTTP/1.0 over the TCP calls. `nettest` checks RESOLVE, PING and TCP; when
+`/services/net` is reachable it goes through the server, otherwise it falls back to the
+kernel syscalls, so it reports the state of either stack.
+
+# What Is Missing
+
+<Table
+  data={{
+    headers: [{ content: "Missing" }, { content: "Consequence" }],
+    rows: [
+      ["Sockets as file descriptors", "No `socket()` fd, no port ownership, no `select`/`poll`; net_* 70..75 and the server protocol are placeholders"],
+      ["Network interrupts", "The PLIC is not wired; every driver is polled and every wait is a bounded pump"],
+      ["TCP server side", "No listen/accept; the stack is a client with one connection"],
+      ["Reassembly and fragmentation", "Fragmented IPv4 and out-of-order TCP segments are dropped"],
+      ["TCP robustness features", "No window scaling, SACK, timestamps, TIME_WAIT linger or PI-style recovery"],
+      ["DHCP, IPv6, routing", "Fixed addresses, IPv4 only, a single default gateway"],
+      ["Multiple NICs in use", "One NIC has one driver; the registry holds up to four devices but nothing load-balances them"],
+    ],
+  }}
+/>
+
+The stack's pure layers are host-tested (`tests/test_net.c`), and the end-to-end
+network-server round trip is `make nettest` (`scripts/run_nettest.sh`), which boots
+QEMU with a host HTTP server forwarded to the guest.
+
+# Related Pages
+
+- [The riscv64 port](/arch/arch-riscv64/) - the virtio-mmio and virtio-pci transports.
+- [Ring-3 servers](/services/ring3-servers/) - how `netsrv` is started and discovered.
+- [Objects and IPC](/ipc/objects-and-ipc/) - the endpoint and shared-page machinery the server protocol uses.
+- [System Calls](/abi/syscalls/) - the net_* numbers in the syscall table.

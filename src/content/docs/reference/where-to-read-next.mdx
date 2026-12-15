@@ -1,0 +1,75 @@
+---
+title: "Where to Read Next"
+description: "A map of the MUPIX documentation: which page answers which question, from first boot to servers, security and the SDK."
+updatedAt: 2026-12-15
+---
+
+import Table from '../../../components/DocTable.astro';
+
+The docs are written as a tour, but you rarely read them in order. This page is the
+index by question.
+
+# If You Are New
+
+<Table
+  data={{
+    headers: [{ content: "Question" }, { content: "Read" }],
+    rows: [
+      ["What is MUPIX and what will I learn?", "Introduction"],
+      ["How do I build and run it?", "Get Started"],
+      ["What does the finished system look like?", "User Space: init, servers and shell"],
+    ],
+  }}
+/>
+
+# If You Want the Deep Dive
+
+<Table
+  data={{
+    headers: [{ content: "Question" }, { content: "Read" }],
+    rows: [
+      ["How does an i386 machine get from Multiboot to kernel_main?", "i386 Architecture"],
+      ["How does a RISC-V machine get from OpenSBI to kernel_main?", "riscv64 Architecture"],
+      ["How would I port MUPIX to another CPU?", "Adding a New Architecture"],
+      ["How do virtual addresses and per-process page tables work?", "Paging & Virtual Memory"],
+      ["How are physical frames and the kernel heap managed?", "Kernel Memory Management"],
+      ["How does the scheduler switch and preempt threads?", "Multitasking & Scheduling"],
+      ["How do clone, TLS, exit_group and futex work?", "Threads and Futexes"],
+      ["What is an object, an endpoint, a shared page or a pipe?", "Objects and IPC"],
+      ["What is the syscall ABI?", "System Calls"],
+      ["How is the initrd structured, and how does the VFS work?", "MUPIXFS, VFS, Objects and File Descriptors, Block Devices and FAT32"],
+      ["How does Ethernet/IPv4/TCP/DNS work here?", "Networking"],
+      ["How are the user-space servers organized?", "Ring-3 Servers"],
+      ["What stops a malicious user program?", "Security and Hardening"],
+      ["What does a musl program run on?", "musl on MUPIX"],
+      ["How do I build an external program?", "SDK, ABI and Examples"],
+    ],
+  }}
+/>
+
+# The Shape of the System
+
+```
+user programs, shell, servers          user/
+        │  syscalls (int 0x80 / ecall)
+        ▼
+objects, fds, VFS, IPC, net, process   kernel/
+        │  arch contracts
+        ▼
+paging, traps, timer, SMP, devices     arch/i386, arch/riscv64
+```
+
+Three contracts hold that stack together, and each has its own document:
+
+- the **syscall ABI** (`sdk/ABI.md`, summarized in [System Calls](/abi/syscalls/));
+- the **architecture contract** ([Adding a New Architecture](/arch/adding-an-arch/));
+- the **object and IPC model** ([Objects and IPC](/ipc/objects-and-ipc/)).
+
+# Conventions
+
+- Paths are repository-relative and refer to the MUPIX source tree.
+- Code snippets are real excerpts unless marked "(abridged)".
+- Limitations are stated as limitations, not hidden. Every "What Is Not Implemented"
+  table is a list of things the code does not do today.
+- The docs track the code at the commit they were built from; when they disagree,
+  the source is the source of truth.

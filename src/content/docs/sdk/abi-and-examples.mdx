@@ -1,0 +1,191 @@
+---
+title: "SDK, ABI and Examples"
+description: "The MUPIX SDK contract: how sdk/ABI.md and sdk/VERSION define a versioned stable interface, what make sdk stages, the example programs and what each one checks, and the exact compiler and linker commands an external developer uses to build for i386 or riscv64."
+updatedAt: 2026-12-15
+---
+
+import Table from '../../../components/DocTable.astro';
+import Feedback from '../../../components/DocFeedback.astro';
+import Accordion from '../../../components/DocAccordion.astro';
+
+MUPIX is meant to be usable by someone outside the kernel tree: you should be able to
+write a program against a documented interface, compile it with a known set of flags,
+and know which parts of the interface will not change under you. That is the SDK. This
+page describes the contract, the staging target and the examples, and points at the
+exact commands for an external build.
+
+# The Contract
+
+`sdk/ABI.md` is the authoritative contract between the MUPIX kernel and userland -- and
+therefore between MUPIX and an external developer. It is derived from the
+implementation, not a wish list: every statement is traceable to sources listed in its
+Appendix B, and where the code does not pin something down the item is marked
+**EXPERIMENTAL** or **UNSPECIFIED** instead of guessed.
+
+`sdk/VERSION` holds the machine-readable version, `MAJOR.MINOR`. The header of
+`sdk/ABI.md` declares the version in prose, and `make version` prints the number from
+`sdk/VERSION`.
+
+<Table
+  data={{
+    headers: [{ content: "Rule" }, { content: "Meaning" }],
+    rows: [
+      [
+        "FROZEN items",
+        "May not change without a MAJOR version bump: syscall numbers and argument order, the register conventions, the negative-errno convention, small-integer fds, struct mupix_stat, the O_* values",
+      ],
+      [
+        "Everything else",
+        "May change in a MINOR release: EXPERIMENTAL syscalls' details, server protocols, limits",
+      ],
+      [
+        "Pre-1.0",
+        "0.MINOR is treated as a compatibility series: FROZEN items may still change from 0.x to 0.y when the code demands it, recorded in ABI.md. From 1.0 on, only a MAJOR bump may change a FROZEN item",
+      ],
+      [
+        "Additions",
+        "New syscalls are appended with the next number; new flags use unused bits; new struct fields are appended (or require a new stat version), existing offsets never move",
+      ],
+      [
+        "Deprecation",
+        "A deprecated syscall keeps its number and behavior until the next MAJOR release; numbers are never reused",
+      ],
+      [
+        "Handle encoding",
+        "Changing it requires a MAJOR bump (it is kernel-internal today, but the rule is written down)",
+      ],
+    ],
+  }}
+/>
+
+<Feedback
+  icon
+  variant="info"
+  title="What the version does not promise"
+  description="The ABI is a contract about the interface, not about completeness: many calls are EXPERIMENTAL or absent (signals, sockets as fds, dynamic linking). Read the per-item markers, not just the version number."
+/>
+
+# What the SDK Contains
+
+The SDK is generated, never checked in: `make sdk` stages it under `build/sdk/`.
+
+```make
+sdk:
+	@rm -rf $(SDK_DIR)
+	@mkdir -p $(SDK_DIR)/include $(SDK_DIR)/include/sys $(SDK_DIR)/examples
+	@cp libc/include/*.h $(SDK_DIR)/include/
+	@cp libc/include/sys/*.h $(SDK_DIR)/include/sys/
+	@cp sdk/ABI.md sdk/VERSION $(SDK_DIR)/
+	@cp sdk/examples/*.c $(SDK_DIR)/examples/
+```
+
+Only `libc/include/*.h` are needed to build a program: they depend on the compiler's
+predefined types (`__SIZE_TYPE__`, ...), not on any architecture header. Arch headers
+under `arch/<arch>/include` are kernel-internal and are deliberately not part of the SDK.
+
+# The Examples
+
+`make sdk-examples` compiles the staged examples against the staged headers with the
+project's userland flags and links them against the in-tree libc:
+
+```bash
+make sdk
+make ARCH=i386    sdk-examples
+make ARCH=riscv64 sdk-examples
+```
+
+<Table
+  data={{
+    headers: [{ content: "Example" }, { content: "What it demonstrates" }],
+    rows: [
+      [
+        "hello.c",
+        "The smallest program: write(1, ...) to the console and return 0. Runs on both architectures.",
+      ],
+      [
+        "file-io.c",
+        "open/read/write/close on the FAT32 volume mounted at /disk; reports the missing volume instead of faulting.",
+      ],
+      [
+        "abi_check.c",
+        "Compile-time assertions on the FROZEN parts: struct mupix_stat size/alignment/offsets, MUPIX_S_IFREG/IFDIR, and the O_* flag values. A mismatch is a build error, not a runtime failure.",
+      ],
+      [
+        "ipc-server.c + ipc-client.c",
+        "Linked into one ipc-pingpong binary: the server creates an endpoint, forks, receives a call and replies; the child calls with four words and checks the reply. Fork duplicates the handle, so both sides use the same endpoint value.",
+      ],
+    ],
+  }}
+/>
+
+The Makefile builds `hello`, `file-io` and `abi_check` as standalone binaries and links
+the server/client pair into `ipc-pingpong` under `build/<arch>/sdk-examples/`.
+
+# Building as an External Developer
+
+The short version: stage the SDK, then use the same flags the project's
+`arch/<arch>/make.config` uses. The underlying invocations from `sdk/ABI.md`
+Appendix A are, for i386:
+
+```
+clang -m32 -fstack-protector-strong -mstack-protector-guard=global \
+      -fno-builtin -nostdinc -fno-pie -ffreestanding \
+      -Ibuild/sdk/include \
+      -c build/sdk/examples/hello.c -o build/i386/sdk-examples/hello.o
+
+ld.lld -m elf_i386 -T user/user.ld -o build/i386/sdk-examples/hello \
+      build/i386/libc/src/crt0.o build/i386/libc/src/string.o \
+      build/i386/libc/src/stdlib.o build/i386/libc/src/stack_chk.o \
+      build/i386/libc/src/syscall.o build/i386/libc/src/errno.o \
+      build/i386/libc/src/stdio.o \
+      build/i386/libc/src/unistd.o build/i386/sdk-examples/hello.o
+```
+
+and for riscv64:
+
+```
+clang --target=riscv64-unknown-elf -march=rv64gc -mabi=lp64d \
+      -fstack-protector-strong -fno-builtin -nostdinc -fno-pie -ffreestanding \
+      -Ibuild/sdk/include \
+      -c build/sdk/examples/hello.c -o build/riscv64/sdk-examples/hello.o
+
+ld.lld -m elf64lriscv -T user/user64.ld -o build/riscv64/sdk-examples/hello \
+      build/riscv64/userlibc/libc/src/crt0_riscv.o \
+      build/riscv64/userlibc/libc/src/string.o \
+      build/riscv64/userlibc/libc/src/stdlib.o \
+      build/riscv64/userlibc/libc/src/stack_chk.o \
+      build/riscv64/userlibc/libc/src/syscall_riscv.o \
+      build/riscv64/userlibc/libc/src/errno.o \
+      build/riscv64/userlibc/libc/src/stdio.o \
+      build/riscv64/userlibc/libc/src/unistd.o \
+      build/riscv64/sdk-examples/hello.o
+```
+
+<Accordion title="Why these flags, and what is not in the SDK">
+
+- `-nostdinc -Ibuild/sdk/include`: only MUPIX public headers; no host libc.
+- `-ffreestanding -fno-builtin -fno-pie`: no hosted C assumptions, no PIC; the ELF
+  loader maps at fixed addresses.
+- `-fstack-protector-strong`: stack canaries. The userland provides
+  `__stack_chk_guard` and `__stack_chk_fail` (`libc/src/stack_chk.c`).
+- `-mstack-protector-guard=global` on i386 because there is no thread pointer to
+  hang a per-thread guard on.
+- The architecture's `user/user.ld` (i386) or `user/user64.ld` (riscv64) linker
+  script: program at the loader's expected address, ELF/program headers inside the
+  first load segment so `AT_PHDR` is valid for TLS-capable runtimes.
+- The in-tree libc objects are linked statically. There is no dynamic loader: the
+  binary is self-contained.
+
+What the SDK does **not** include is the kernel, the arch headers or a packaging tool.
+To run your program, put the binary in the MUPIXFS initrd (i386) or on the FAT32 volume
+(it appears at `/disk`), then execute it by path from the shell. The in-tree `install`
+program copies the boot files to a FAT32 volume; it is not a general package manager.
+
+</Accordion>
+
+# Related Pages
+
+- [System Calls](/abi/syscalls/) - the tour of the syscall ABI.
+- [User Space: init, servers and shell](/userspace/init-and-shell/) - where SDK programs run.
+- [musl on MUPIX](/userspace/musl-on-mupix/) - a full libc built against the same ABI.
+- [Get Started](/get-started/) - building the tree in the first place.

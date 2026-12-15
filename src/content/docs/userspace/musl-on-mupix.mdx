@@ -1,0 +1,194 @@
+---
+title: "musl on MUPIX"
+description: "The musl 1.2.5 port overlay: how the pinned source is fetched and patched, how syscalls.mupix maps Linux syscall names to MUPIX numbers (or stubs them), the seven patches and why each exists, make musl / make musl-run, what the examples prove works, and the port's limits."
+updatedAt: 2026-12-15
+---
+
+import Table from '../../../components/DocTable.astro';
+import Feedback from '../../../components/DocFeedback.astro';
+import Accordion from '../../../components/DocAccordion.astro';
+
+The in-tree `libc/` is MUPIX's own: small, freestanding, and enough for the shell and
+servers. On riscv64 there is a second, much more complete option: a port of
+[musl](https://musl.libc.org) 1.2.5. The `musl/` directory contains **only the port** --
+mapping, patches, examples and build script -- never the musl source, which is fetched
+into `build/tools/musl` on demand. `make clean` removes it and the next build refetches.
+
+<Feedback
+  icon
+  variant="info"
+  title="riscv64 only"
+  description="The musl port targets RV64GC with the lp64d ABI. i386 keeps the in-tree libc, which has no thread pointer and no TLS, both of which musl requires."
+/>
+
+# The Build Pipeline
+
+`make musl` runs `musl/build.sh`. Everything it generates stays under `build/`:
+
+1. **fetch** musl 1.2.5 (`v1.2.5`) into `build/tools/musl` unless it is already there;
+2. **configure** with
+   `CC="clang --target=riscv64-unknown-elf -march=rv64gc -mabi=lp64d" AR=llvm-ar RANLIB=llvm-ranlib ./configure --target=riscv64-unknown-elf --disable-shared`
+   (static only);
+3. **apply** `musl/patches/*.patch` idempotently -- a changed patch set resets the tree with `git checkout` and rebuilds;
+4. **generate** `obj/include/bits/syscall.h` from `musl/syscalls.mupix`, overwriting what musl would have generated from its RISC-V header; a changed mapping forces a full rebuild because every object includes it;
+5. **make** musl: `libc.a`, `crt1.o`, `crti.o`, `crtn.o`;
+6. **build the compiler runtime**: a stock clang has no riscv64 builtins archive, and musl's `printf` formats floats through `long double` (binary128 on riscv64), which lowers to `__addtf3`, `__multf3`, `__divtf3`, ... -- the needed functions are compiled from a pinned compiler-rt checkout into `build/musl-rv64/libbuiltins.a`;
+7. **link** each example statically:
+   `ld.lld -m elf64lriscv -T user/user64.ld -o <exe> crt1.o crti.o <exe>.o libc.a libbuiltins.a crtn.o`;
+8. `make musl-run` additionally builds a kernel in `build/musl-rv64` whose initrd carries the examples and boots it in QEMU. Nothing in `build/riscv64` is touched.
+
+# The Syscall Mapping
+
+`musl/syscalls.mupix` is the single source of truth for the Linux syscall names musl
+uses:
+
+- `NAME NUMBER` maps `SYS_NAME` to a MUPIX number from `kernel/include/kernel/syscall.h`;
+- `NAME STUB` emits `#define SYS_NAME 0` -- syscall 0 is invalid, so the kernel prints one
+  diagnostic line and returns `-ENOSYS`, which is exactly what musl's fallbacks expect;
+- a name that is **not listed stays undefined**, so musl's `#ifdef SYS_...` alternatives compile (for example, no `SYS_open` means `open()` goes through `openat`).
+
+Do not add an entry unless the MUPIX call has the same argument shape: the ABI is
+positional.
+
+## Mapped
+
+<Table
+  data={{
+    headers: [{ content: "musl" }, { content: "MUPIX" }, { content: "musl" }, { content: "MUPIX" }],
+    rows: [
+      ["exit", "5 exit", "mmap", "39 mmap"],
+      ["exit_group", "61 exit_group", "munmap", "40 munmap"],
+      ["fork", "4 fork", "mprotect", "41 mprotect"],
+      ["execve", "6 execve", "set_tid_address", "64 set_tid_address"],
+      ["getpid", "7 getpid", "futex", "63 futex"],
+      ["gettid", "60 gettid", "getcwd", "51 getcwd"],
+      ["clone", "59 clone", "fchdir", "52 fchdir"],
+      ["read", "14 readfd", "openat", "53 openat"],
+      ["write", "15 writefd", "uname", "54 uname"],
+      ["close", "16 closefd", "getuid / geteuid", "23 getuid"],
+      ["lseek", "42 lseek", "getgid / getegid", "24 getgid"],
+      ["fstat", "43 fstat", "setuid", "25 setuid"],
+      ["stat", "20 stat", "setgid", "26 setgid"],
+      ["getdents64", "48 getdents64", "getrandom", "37 getrandom"],
+      ["fcntl", "49 fcntl", "sched_yield", "3 yield"],
+      ["dup / dup3", "44 / 46", "unlink", "21 unlink"],
+      ["pipe2", "47 pipe2", "mkdir", "22 mkdir"],
+      ["brk", "38 brk", "clock_gettime", "65 clock_gettime"],
+      ["chdir", "50 chdir", "clock_getres", "66 clock_getres"],
+      ["nanosleep", "68 nanosleep", "clock_nanosleep", "69 clock_nanosleep"],
+      ["gettimeofday", "67 gettimeofday", "", ""],
+    ],
+  }}
+/>
+
+The full list is in the file; this table is the shape of it.
+
+## Stubbed
+
+`rt_sigaction`/`rt_sigprocmask`/`rt_sigreturn`, `ioctl`, `madvise`, `mremap`,
+`statx`/`newfstatat`, `poll`/`ppoll`, `wait4`, `kill`/`tkill`/`tgkill`,
+`set_robust_list`, `prlimit64`, `umask`, `getrusage`, `sched_getaffinity`,
+`membarrier`, `rseq`, `readv`/`writev` (emulated, see patch 3), `preadv`/`pwritev`, and
+the Linux-only interfaces (sockets, SysV IPC, epoll, inotify, fanotify, ptrace, mount,
+...).
+
+<Accordion title="The three stubs that matter most">
+
+- **clone / futex / set_tid_address** are the thread trio that makes pthreads work:
+  clone creates threads, futex backs mutexes and condition variables, and
+  set_tid_address installs the tid word musl clears at thread exit. `CLONE_CHILD_CLEARTID`
+  zeroes that word and wakes the joiner, which is how `pthread_join` returns.
+  `set_robust_list` stays stubbed: robust mutexes have no owner-death cleanup.
+- **ioctl** is stubbed: musl's first stdout write probes `TIOCGWINSZ`, gets `-ENOSYS`
+  and falls back to line/unbuffered stdout. Each stubbed call prints one
+  `[ERROR] Unknown syscall: 0` line; a threaded run prints several (signal-mask and
+  membarrier probes in the thread paths).
+- **wait4** is stubbed even though fork is mapped, so there is no fork + wait in this
+  port yet.
+
+</Accordion>
+
+# The Seven Patches
+
+The musl tree is only ever touched through `musl/patches/`:
+
+<Table
+  data={{
+    headers: [{ content: "Patch" }, { content: "Why" }],
+    rows: [
+      [
+        "0001-fcntl-mupix-open-flags",
+        "MUPIX O_* flags differ from Linux's (O_RDONLY is 0x1, not 0). openat() translates them, and open() now goes through openat().",
+      ],
+      [
+        "0002-stat-mupix-stat-struct",
+        "The kernel fills its own 20-byte struct mupix_stat, not Linux's struct stat; __fstatat() translates (and uses AT_FDCWD only).",
+      ],
+      [
+        "0003-stdio-emulated-readv-writev",
+        "There is no readv/writev syscall, so they are emulated over read/write, and stdio uses them.",
+      ],
+      [
+        "0004-crt-mupix-startup-abi",
+        "MUPIX passes argc in a0 and has no argc word on the stack, while _start_c wants p[0] = argc. The crt stores argc in a stack slot and passes p = &argc.",
+      ],
+      [
+        "0005-tls-ignore-empty-pt-tls",
+        "lld always emits the declared PT_TLS, even an empty one (p_align == 0), which musl's alignment arithmetic turns into a bogus TLS offset. A zero-size PT_TLS is treated as absent.",
+      ],
+      [
+        "0006-getcwd-mupix-return-value",
+        "MUPIX getcwd returns 0 on success where Linux returns the length, and musl treats 0 as an error.",
+      ],
+      [
+        "0007-riscv64-mupix-syscall-abi",
+        "musl's riscv64 clone.s/__unmapself.s hardcode Linux syscall numbers and Linux's clone argument order. MUPIX keeps i386-style clone(flags, stack, ptid, ctid, tls) and numbers clone 59, munmap 40, exit 5.",
+      ],
+    ],
+  }}
+/>
+
+# Startup and TLS
+
+`crt1.o` from musl is used as-is. The kernel provides `argc`/`argv`/`envp` and the auxv;
+`AT_PHDR` is what matters, because musl walks the program headers to find `PT_TLS`.
+`user/user64.ld` emits `PT_TLS` for `.tdata`/`.tbss` inside the data `PT_LOAD`, so
+`static_init_tls()` finds it through `AT_PHDR`, copies it into its TLS block and sets
+`tp` in user space (`__set_thread_area`). That needs no kernel support: `tp` is
+user-owned on riscv64 and survives traps (the kernel saves it in the trap frame). `errno`
+and `_Thread_local` variables live in that block.
+
+# What Works
+
+| Example | Proves |
+|---------|--------|
+| `hello.c` | `write` + `exit`: startup, the raw syscall path |
+| `printf.c` | `printf` (integers, strings, floats), `malloc`/`free` (mallocng over mmap), thread-local storage, `errno` + `%m` |
+| `fileio.c` | `open`/`read`/`close` through the VFS (`fileio hello.txt`) |
+| `pthreads.c` | 4 pthreads: mutex counter, condition-variable handshake and broadcast, join, per-thread TLS |
+| `clocktime.c` | `clock_gettime` (monotonic + realtime) and a 100 ms `nanosleep`, checking the measured monotonic delta |
+
+# Limits
+
+- Static executables only (`--disable-shared`, no dynamic loader).
+- pthreads work (create/join, mutexes, condition variables), but there are no signals
+  (`pthread_kill`, cancellation through signals and `sigwait` cannot work) and no
+  fork + wait (`wait4` is stubbed; `fork` itself is mapped). Timed waits resolve at the
+  100 Hz scheduler tick.
+- Robust mutexes have no owner-death cleanup (`set_robust_list` stubbed).
+- `stat`/`fstat` translate only the fields MUPIX has; timestamps, uid/gid and device
+  numbers are zero.
+- `openat` supports `AT_FDCWD` only -- a directory fd cannot be used as a base.
+- `readv` reads the first segment only (a short read is legal).
+- Clock resolution is the platform counter period on riscv64 (100 ns on QEMU), while
+  timed waits still wake on the 100 Hz scheduler tick; `CLOCK_REALTIME` is anchored to
+  the boot RTC (or the Unix epoch when there is none).
+- `printf` floating point works because the port builds a compiler runtime; other
+  `long double` math pulls in more of it as the link demands.
+
+# Related Pages
+
+- [Threads & Futexes](/tasking/threads-and-futex/) - the kernel primitives musl's pthreads stand on.
+- [The riscv64 port](/arch/arch-riscv64/) - `tp`, the trap frame and the embedded initrd the examples travel in.
+- [User Space: init, servers and shell](/userspace/init-and-shell/) - the in-tree libc alternative.
+- [SDK and Examples](/sdk/abi-and-examples/) - the ABI contract the mapping implements.

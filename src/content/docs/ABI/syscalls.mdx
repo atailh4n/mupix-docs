@@ -1,6 +1,6 @@
 ---
 title: "System Calls"
-description: "How user-space programs request kernel services in MUPIX on i386 and riscv64: the register ABI, the negative-errno convention, the 1..84 syscall table, small-integer file descriptors over object handles, and user-pointer validation."
+description: "How user-space programs request kernel services in MUPIX on i386 and riscv64: the register ABI, the negative-errno convention, the 1..87 syscall table, small-integer file descriptors over object handles, and user-pointer validation."
 updatedAt: 2026-12-15
 ---
 
@@ -183,6 +183,11 @@ renumbered.
         "kill proc_list",
         "EXPERIMENTAL, behind the process server",
       ],
+      [
+        "85–87",
+        "object_publish object_unpublish service_open",
+        "EXPERIMENTAL, the /services namespace",
+      ],
     ],
   }}
 />
@@ -247,7 +252,9 @@ process address space and descriptor table) or a process (without it). `gettid` 
 the thread id while `getpid` returns the thread-group id. `futex` is the kernel half of
 user-space locks, keyed by the **physical** address of the word so threads and shm
 mappings meet even with different virtual addresses. `set_tid_address` records the word
-cleared and woken at thread exit (the join protocol used by musl pthreads).
+cleared and woken at thread exit (the join protocol used by musl pthreads). See
+[Threads & Futexes](/tasking/threads-and-futex/) for the flag subset and the futex
+operations.
 
 </Accordion>
 
@@ -316,32 +323,38 @@ ABI.
 The 64-entry table is an implementation limit, not a contract: it may grow. A program
 must handle `-EMFILE` rather than assume a number.
 
-## Server Discovery by Inherited Descriptor
+## Server Discovery by Name
 
-There is no name service for the ring-3 servers yet. The shell starts `consrv`,
-`blksrv`, `fssrv`, `netsrv` and `procsrv` and installs the client end of each endpoint at
-a fixed descriptor:
+Servers publish their endpoints in the object namespace under `/services/<name>`, and
+clients open them by name:
 
 <Table
   data={{
-    headers: [{ content: "fd" }, { content: "Server" }, { content: "Constant" }],
+    headers: [{ content: "Name" }, { content: "Server" }, { content: "Client library" }],
     rows: [
-      ["0/1/2", "console (consrv)", "the standard descriptors, replaced with endpoints"],
-      ["7", "block (blksrv)", "BLOCK_IPC_SERVER_FD"],
-      ["8", "filesystem (fssrv)", "FS_IPC_SERVER_FD"],
-      ["9", "network (netsrv)", "NET_IPC_SERVER_FD"],
-      ["10", "process (procsrv)", "PROC_IPC_SERVER_FD"],
+      ["/services/block", "blksrv", "blockclient.h"],
+      ["/services/fs", "fssrv", "fsclient.h"],
+      ["/services/net", "netsrv", "netclient.h"],
+      ["/services/proc", "procsrv", "procclient.h"],
+      ["0/1/2 (console)", "consrv", "endpoint read/write, no name"],
     ],
   }}
 />
 
-Every program the shell runs inherits these descriptors because they are not
-`FD_CLOEXEC`. The shell's private console spares are different: they are duplicates of the
-real console marked `FD_CLOEXEC`, so they never leak into clients. This whole convention
-is **EXPERIMENTAL**. The intended replacement is the mechanism the device objects
-already use: publish the endpoint in the object namespace (for example `/servers/block`)
-and open it by name with a permission check. Until then a program must treat a missing
-descriptor as "server not available", and fall back to the kernel path where one exists.
+`object_publish(fd, name)` (85) and `service_open(name, access)` (87) are the kernel calls;
+`object_unpublish` (86) removes a name. A published name is a **weak reference**: when the
+server closes its last handle the object dies and the name disappears, so a stale service
+is never reachable. The shell still keeps its own copies of the client ends at slots 7-10
+for the servers it starts, but those are marked `FD_CLOEXEC` and are shell-private, not
+ABI.
+
+What remains experimental: publishing is root-only, per-service access modes do not exist
+(an endpoint is owned by its creator with mode ALL, so any client may open it), directory
+modes are not enforced during a path walk, and replies carry no requester tag so clients
+sharing one endpoint must not run concurrently. The intended direction is a
+capability-based service model with per-service permissions; `sdk/ABI.md` section 6.11
+tracks the contracts, and the [ring-3 servers page](/services/ring3-servers/) documents
+each server.
 
 ## User Space Safety
 
@@ -421,7 +434,7 @@ Following `sdk/ABI.md` section 12:
   `O_*` values.
 - **Experimental:** syscalls 59..75's details (clone flags, futex internals, tick
   granularity, the network interface), the device calls 76..81, the process calls 83/84,
-  the server protocols and the fixed descriptors 7–10, and the display demo session.
+  the /services namespace 85..87, the server protocols, and the display demo session.
 - **Limits, not contractual:** the 64-entry fd table, the 64-entry handle table, the
   255-byte syscall path / 1024-byte VFS path, the 1 MiB shared-memory cap, four IPC
   words and one capability per message. They may grow; handle the error instead.

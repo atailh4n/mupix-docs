@@ -1,0 +1,262 @@
+---
+title: "Threads and Futexes"
+description: "How MUPIX splits a process from its threads, what clone flags it understands, how per-thread kernel stacks and TLS work on each architecture, how exit and exit_group interact, and how futexes keyed by physical address plus CLONE_CHILD_CLEARTID give musl real pthreads."
+updatedAt: 2026-12-15
+---
+
+import Table from '../../../components/DocTable.astro';
+import Feedback from '../../../components/DocFeedback.astro';
+import Accordion from '../../../components/DocAccordion.astro';
+
+The [scheduling page](/tasking/multitasking-and-scheduling/) covers how MUPIX picks
+the next thread to run. This page is about the thread abstraction itself: what a thread
+owns versus what it shares, what `clone` accepts, where the thread pointer lives, what
+happens at exit, and how a futex turns a user-space word into a sleep queue.
+
+# The Process/Thread Split
+
+MUPIX has exactly two descriptors:
+
+<Table
+  data={{
+    headers: [{ content: "Descriptor" }, { content: "Owns" }],
+    rows: [
+      [
+        "process_t (kernel/include/kernel/process.h)",
+        "The thread group: page directory, object handle table, fd map and per-fd flags, VMA list, brk/mmap state, credentials, cwd, comm, exit status",
+      ],
+      [
+        "sched_task_t (kernel/include/kernel/sched.h)",
+        "One thread: tid (pid field), kernel stack, saved user registers, FPU context, clone tid words, futex wait state, IPC state, scheduling links, pointer to its process",
+      ],
+    ],
+  }}
+/>
+
+Every thread points at exactly one process through `proc`; a process with live
+threads has at least one. `getpid()` returns the thread-group id (the leader's tid) and
+`gettid()` the caller's own thread id.
+
+Lifetime is a reference count: **threads that have not exited + 1**. The `+1` is the
+identity reference that keeps the process -- and its zombie leader -- alive after the
+last thread exits, so the parent's `wait()` can still collect the status. The parent
+reaps the leader, which drops the last reference and frees the process.
+
+## Per-thread Kernel Stacks
+
+Each thread gets its own 32 KiB kernel stack (`TASK_KERNEL_STACK_SIZE = 8 * 4096`),
+allocated with the thread descriptor and freed at reap. It is not one page for a
+reason: a syscall descends from the syscall layer into the fd layer, the VFS and FAT32,
+whose `vol_read()` keeps a 4 KiB bounce buffer on the stack; a deep `vfs_lookup()` alone
+uses about 10 KiB for the component array and path buffers. The stack also holds the
+saved user frame, so a thread that blocks in a syscall keeps its whole register state
+there until it is scheduled again.
+
+On riscv64 the top must be 16-byte aligned because a trap frame is `TF_SIZE` (288)
+bytes below it; `kmalloc` only guarantees 4-byte alignment, so `kernel_stack_top` is
+rounded down while `stack_base` keeps the original pointer for `kfree`.
+
+## TLS and the Thread Pointer
+
+The architectures differ here, and it is a real capability difference, not a detail:
+
+<Table
+  data={{
+    headers: [{ content: "Architecture" }, { content: "Thread pointer" }],
+    rows: [
+      [
+        "riscv64",
+        "tp. In S-mode the kernel uses tp as its per-CPU pointer; in U-mode tp belongs to the thread (TLS). The trap entry saves the user tp in the frame and reloads the kernel tp from the per-hart stub; the return path restores the user value. CLONE_SETTLS simply writes the child frame's tp. tp is user-owned, so musl sets it itself with no kernel help.",
+      ],
+      [
+        "i386",
+        "None. There is no segment-based TLS setup, CLONE_SETTLS is ignored, and the in-tree libc keeps errno as a plain global. Per-thread errno needs TLS and is future work.",
+      ],
+    ],
+  }}
+/>
+
+<Feedback
+  icon
+  variant="info"
+  title="Why tp is special on riscv64"
+  description="A trap from U-mode has no free register to discover the hart, and tp holds a user value. The kernel solves this by giving every hart its own stvec stub (trap_entry_table) with its CPU index baked into the instruction stream; only after the trap frame is built does the stub reload tp from cpu_by_index[n]. The riscv64 architecture page walks the sscratch swap in detail."
+/>
+
+# clone Flags
+
+`clone(flags, stack, ptid, ctid, tls)` (syscall 59) is the only thread/process creation primitive below `fork()`:
+
+```c
+#define CLONE_VM             0x00000100u
+#define CLONE_FS             0x00000200u
+#define CLONE_FILES          0x00000400u
+#define CLONE_SIGHAND        0x00000800u
+#define CLONE_THREAD         0x00010000u
+#define CLONE_SYSVSEM        0x00040000u
+#define CLONE_SETTLS         0x00080000u
+#define CLONE_PARENT_SETTID  0x00100000u
+#define CLONE_CHILD_SETTID   0x01000000u
+#define CLONE_CHILD_CLEARTID 0x00200000u
+#define CLONE_DETACHED       0x00400000u
+```
+
+The kernel accepts this subset. `process_clone_flags_ok()` is the single validator:
+
+- only supported bits plus `SIGCHLD` in the low byte;
+- `CLONE_SIGHAND` requires `CLONE_VM` (as on Linux);
+- `CLONE_THREAD` requires `CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND` and
+  forbids a termination signal;
+- `CLONE_SYSVSEM` and `CLONE_DETACHED` are accepted and ignored (there are no SysV
+  semaphores; a thread is joined through its tid word, not waited for).
+
+<Feedback
+  icon
+  variant="warning"
+  title="Without CLONE_THREAD it is always fork-like"
+  description="MUPIX has one address space per process. CLONE_VM/FS/FILES named without CLONE_THREAD still produce a new process with an eagerly copied address space and a duplicated descriptor table - a documented deviation from Linux, where those flags would share the resources across processes."
+/>
+
+With `CLONE_THREAD` the child joins the caller's process: same address space, handle
+table, cwd and credentials, and the process is only reference-counted. Without it,
+`process_fork()` copies everything. `stack` is the child's user stack (0 inherits);
+the kernel stack is always fresh. `fork()` is exactly `clone(SIGCHLD)`.
+
+The child's saved trap frame is a copy of the parent's, with the return value register
+set to 0. On riscv64 the program counter is also advanced by 4, because `sepc` still
+points at the `ecall` when `clone` runs in the parent; on i386 the CPU has already saved
+the return address after `int 0x80`. The child resumes in U-mode through the normal trap
+return path.
+
+# Exit and exit_group
+
+<Table
+  data={{
+    headers: [{ content: "Call" }, { content: "Effect" }],
+    rows: [
+      ["exit(status) (5)", "Ends the calling thread. The process ends when its last thread does; its exit status is that thread's."],
+      ["exit_group(status) (61)", "Ends every thread. The status is recorded once for the whole thread group (group_exit), and the other threads are asked to leave at the next safe point."],
+      ["kill(pid, 9/15) (83)", "Terminates the whole process from outside; its waitable status becomes 128+signal."],
+    ],
+  }}
+/>
+
+`exit_group` cannot kill a sibling in the middle of a locked kernel section. It sets
+`exit_requested` on every other thread and wakes it if it is blocked. The thread then
+exits at a safe point: after a syscall returns (the riscv64 trap glue checks it directly),
+or at a timer tick. A thread retired this way is detached immediately, so
+`thread_count` can reach zero while its task is still being switched out; the reaper
+additionally waits for `on_cpu == 0` before touching the address space.
+
+# The Join Protocol: CLEARTID
+
+`pthread_join` needs to know when a thread has finished and then free its resources.
+The kernel provides the second half with two clone flags and a futex:
+
+- `CLONE_CHILD_SETTID`: on first run the child writes its tid to `*ctid`;
+- `CLONE_CHILD_CLEARTID`: at thread exit (or exec) the kernel clears `*ctid` to 0
+  and wakes futex waiters on that word;
+- `set_tid_address(tidptr)` (64) is the same clear-on-exit contract for the main thread
+  without `clone`.
+
+Ordering is deliberate: the word is cleared **first**, then waiters are woken. A joiner
+that loses the race re-reads the word, sees 0 and returns instead of sleeping forever.
+`CLONE_PARENT_SETTID` publishes the tid in the parent before the child can run, because
+a fast-exiting child would otherwise have its clear overwritten by a later parent store.
+
+# Futexes
+
+A futex is a 32-bit user word plus a kernel wait queue. The word carries the state (a
+lock value, a sequence number, a tid); the kernel only provides "sleep while the word
+still equals V" and "wake up to N sleepers", atomic with respect to the word.
+
+## Keyed by Physical Address
+
+Wait queues are keyed by the **physical address** of the word -- page frame plus
+offset -- translated through the caller's page tables with `paging_user_page_phys()`.
+Two threads of one process, a process and its shm peer, or a display mapping all meet
+on the same queue no matter what virtual address they use. An unmapped or supervisor
+page is `-EFAULT`.
+
+This gives Linux's fork semantics for free: fork eagerly copies the address space, so
+the child's private pages are different frames and its futexes no longer alias the
+parent's; shared frames (`CLONE_THREAD`, shm) still alias. The caller must keep the word
+mapped while waiting or waking: there is no mmap lock and the kernel holds no reference
+on the mapping.
+
+The implementation is a fixed 64-bucket hash table, each bucket with an irqsave
+spinlock and a wait queue. The lock order is `bucket lock -> sched_state_lock`; the
+timer tick never takes a bucket lock, it only unlinks timed-out waiters under the
+scheduler lock.
+
+## The ABI
+
+```c
+futex(uaddr, op, val, timeout, uaddr2, val3)   /* syscall 63 */
+```
+
+The argument order is Linux's:
+
+<Table
+  data={{
+    headers: [{ content: "Operation" }, { content: "Behavior" }],
+    rows: [
+      ["FUTEX_WAIT (0)", "If *uaddr != val return -EAGAIN; else block until woken (0) or the relative timeout expires (-ETIMEDOUT)"],
+      ["FUTEX_WAKE (1)", "Wake at most val waiters; return how many"],
+      ["FUTEX_REQUEUE (3)", "Wake up to val waiters on uaddr, then move up to the timeout argument (Linux val2) remaining waiters to uaddr2's queue; returns the number woken"],
+      ["FUTEX_WAIT_BITSET (9)", "Like WAIT, but the waiter matches only a WAKE_BITSET whose bitset intersects val3 (non-zero); the timeout is ABSOLUTE"],
+      ["FUTEX_WAKE_BITSET (10)", "Wake at most val waiters whose bitset intersects val3 (non-zero)"],
+    ],
+  }}
+/>
+
+`FUTEX_PRIVATE_FLAG` (128) is accepted and treated exactly like the shared form --
+the physical key already covers both. `FUTEX_CLOCK_REALTIME` and every other flag or
+operation (PI, robust lists, CMP_REQUEUE, WAKE_OP, ...) are rejected with `-EINVAL` for
+unknown flags and `-ENOSYS` for unknown operations.
+
+The timeout is a pointer to `struct futex_timespec { int64_t sec; int64_t nsec; }`,
+two 64-bit fields in Linux order on **both** architectures (MUPIX does not use i386's
+32-bit longs here). WAIT treats it as relative, WAIT_BITSET as absolute on the monotonic
+100 Hz tick clock. Sub-tick values round up; a zero relative timeout returns
+`-ETIMEDOUT` immediately.
+
+<Accordion title="What made musl pthreads possible">
+
+musl's `pthread_create` is `clone` with the thread flags (`CLONE_VM`, `FS`, `FILES`,
+`SIGHAND`, `THREAD`), `CLONE_SETTLS` for the new TLS block and
+`CLONE_CHILD_CLEARTID` for the join word. A mutex is a `FUTEX_WAIT`/`WAKE` pair on a
+32-bit word; a condition variable adds `FUTEX_WAIT_BITSET`/`WAKE_BITSET`, and its
+private implementation uses `FUTEX_REQUEUE` to hand waiters from the cv barrier to the
+mutex -- which is why REQUEUE was implemented rather than skipped. `pthread_join` waits
+on the CLEARTID word.
+
+`make musl` builds musl 1.2.5 for riscv64; `musl/examples/pthreads.c` runs four
+threads with a mutex counter, a condition variable handshake and per-thread TLS, then
+joins them all. The in-tree `thtest` and `futextest` exercise the raw primitives without
+musl. The [musl page](/userspace/musl-on-mupix/) covers the port as a whole.
+
+</Accordion>
+
+# What Is Not Implemented
+
+<Table
+  data={{
+    headers: [{ content: "Missing" }, { content: "Consequence" }],
+    rows: [
+      ["Signals", "A faulting thread is killed; kill only terminates; pthread_kill and cancellation through signals cannot work"],
+      ["Robust futexes and PI locks", "set_robust_list is not implemented: a process that dies holding a lock leaves it locked"],
+      ["Thread pointer on i386", "No TLS; CLONE_SETTLS is ignored and the in-tree errno is global"],
+      ["Copy-on-write fork", "Every thread-group fork copies all user pages"],
+      ["CPU affinity / priority policy", "priority is stored but ignored; a thread may migrate between ticks"],
+      ["Detached-thread ownership beyond the tid word", "No wait()able thread objects; CLONE_DETACHED is accepted and ignored"],
+    ],
+  }}
+/>
+
+# Related Pages
+
+- [Multitasking & Scheduling](/tasking/multitasking-and-scheduling/) - the run queues and preemption.
+- [Objects and IPC](/ipc/objects-and-ipc/) - the endpoint wait queues the scheduler also serves.
+- [musl on MUPIX](/userspace/musl-on-mupix/) - how the pthreads example is built and what is stubbed.
+- [The ABI contract](/sdk/abi-and-examples/) - clone and futex in `sdk/ABI.md`.

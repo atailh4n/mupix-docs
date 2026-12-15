@@ -1,0 +1,272 @@
+---
+title: "Objects and IPC"
+description: "The NT-style object manager at the center of MUPIX - weak names, handle generations, owner and mode access - and the primitives built on it: endpoints with send/recv/call/reply and capability transfer, shared memory with mapping lifetime, pipes, and how the ring-3 servers use them."
+updatedAt: 2026-12-15
+---
+
+import Table from '../../../components/DocTable.astro';
+import Feedback from '../../../components/DocFeedback.astro';
+import Accordion from '../../../components/DocAccordion.astro';
+
+Everything a MUPIX process can name -- a file, an endpoint, a pipe, a shared page, a
+device window -- is an **object**. The object manager is the kernel's single ownership
+and naming mechanism; the IPC primitives are object types built on top of it. This page
+describes the object model first, then the three IPC mechanisms, then how the ring-3
+servers combine them.
+
+# The Object Model
+
+An object is a header followed by a type-specific body in one `kmalloc` block:
+
+```c
+struct object_header {
+    object_type_t *type;
+    uint32_t ref_count;
+    uint32_t handle_count;          /* informational */
+    object_name_entry_t *name_entry; /* NULL if unnamed */
+    object_security_t security;
+};
+```
+
+`object_create()` zeroes the body and returns an object with `ref_count == 1`, no
+handles and no name. `object_body()` is the only legal way to reach the body. A static
+`object_type_t` describes each type:
+
+<Table
+  data={{
+    headers: [{ content: "Callback" }, { content: "When it runs" }],
+    rows: [
+      ["parse", "A path lookup resolved this object and still has path text left: let the type consume it (directories recurse, device objects resolve their own names)"],
+      ["destroy", "ref_count reached zero: release the body's own resources before the manager frees the block"],
+      ["handle_add / handle_remove", "After a handle is installed / before a handle's reference is dropped (insert, dup, dup2, fork, close, table destroy)"],
+    ],
+  }}
+/>
+
+The handle hooks are how a type that gives different roles to different handles can
+count them: the pipe counts its read and write ends this way, which makes EOF and
+`EPIPE` exact across `dup`, `dup2` and `fork`.
+
+## Names Are Weak References
+
+A name in a directory does **not** keep an object alive. Naming an object does not raise
+its reference count, and when an object is destroyed its name entry is unlinked. An
+object lives exactly as long as something holds a reference: a handle, a kernel
+subsystem, or a mapping.
+
+In this version an object has at most one name. The header has a single `name_entry`
+pointer, so multiple hard links are a later extension. Paths are `/`-separated and
+relative to the root passed to `object_open()`; a leading `/` is skipped and component
+comparison is byte-exact (case-sensitive).
+
+The namespace used to change only at boot. With `/services` a server can name its
+endpoint at run time, so every directory entry list and every object's back pointer is
+protected by one namespace spinlock. Lookups take a reference on the resolved object
+while still under that lock, so the object cannot be destroyed under the caller between
+lookup and use.
+
+## Handles Carry a Generation
+
+A handle is a 32-bit value: the low 16 bits are the slot index, the high 16 bits the
+slot's generation.
+
+```c
+#define OBJECT_HANDLE_INDEX(h)      ((uint32_t)(h) & 0xFFFFu)
+#define OBJECT_HANDLE_GENERATION(h) ((uint32_t)(h) >> 16)
+```
+
+Closing a slot bumps its generation (skipping 0, which would collide with the invalid
+handle), so a stale handle never resolves to a reused slot -- until the 16-bit
+generation wraps after 65535 reuses, which is documented as a later extension. The table
+has 64 slots; slot 0 is never allocated. The encoding is kernel-internal: user space sees
+small integer fds, not handles.
+
+## Access Is Decided Once, at Open
+
+<Table
+  data={{
+    headers: [{ content: "Bit" }, { content: "Meaning" }],
+    rows: [
+      ["OBJECT_ACCESS_READ (1)", "May read: recv, read(2) on an endpoint, shm_map read-only"],
+      ["OBJECT_ACCESS_WRITE (2)", "May write: send, write(2) on an endpoint"],
+      ["OBJECT_ACCESS_EXECUTE (4)", "Defined for completeness; not required by the current types"],
+      ["OBJECT_ACCESS_DELETE (8)", "Defined for completeness; names are unlinked through the API"],
+    ],
+  }}
+/>
+
+`object_open()` walks the path, then computes the granted mask from the requester's id:
+
+- the owner (`security.owner_id == requester_id`) gets `OBJECT_ACCESS_ALL`;
+- everybody else gets `security.mode`.
+
+The result is stored in the handle's slot and is all that later operations check.
+Capability transfer copies the grant unchanged: a receiver gets exactly what the sender
+held, never more. `object_handle_restrict()` derives a new handle with
+`new_granted = old_granted & mask`; bits the source never had are silently ignored, so a
+restriction can only remove rights, and the restriction travels with the handle if it is
+transferred.
+
+<Feedback
+  icon
+  variant="info"
+  title="Owner plus mode, not an ACL"
+  description="The security descriptor is a single owner id and a single mode mask - the smallest thing that supports the /devices and /services policies. There are no ACLs, no per-user lists and no capability model beyond the handle grant. Directory modes are not enforced while walking a path today: the final object's owner/mode decides access."
+/>
+
+# Endpoints
+
+An endpoint is an object whose body holds one spinlock and three wait queues:
+
+```c
+typedef struct endpoint_body {
+    spinlock_t lock;
+    wait_queue_t senders;
+    wait_queue_t receivers;
+    wait_queue_t reply_waiters;   /* callers waiting for our reply */
+} endpoint_body_t;
+```
+
+`ipc_endpoint_create()` creates one, installs it in the caller's table with
+`READ|WRITE` and returns the lowest free fd. The handle grant *is* the capability:
+
+<Table
+  data={{
+    headers: [{ content: "Operation" }, { content: "Required grant" }],
+    rows: [
+      ["send", "WRITE"],
+      ["recv", "READ"],
+      ["call", "READ | WRITE"],
+      ["reply", "none -- it answers the call recorded in the task"],
+    ],
+  }}
+/>
+
+A message is exactly four machine words (`uintptr_t`). They are staged in the sender's
+or receiver's task descriptor (`ipc_msg`), kernel memory that exists in every address
+space, so the kernel never has to copy between two user address spaces: only the final copy to the
+receiver's validated user buffer touches user memory, in the receiver's own context.
+
+## send, recv, call, reply
+
+- `send` completes when the message has been handed to a receiver's staging buffer --
+  before that receiver copies it out. With no waiting receiver the sender blocks until
+  one takes it.
+- `call` delivers like `send`, then waits. The receiver that takes the message becomes
+  the caller's server: the task records the caller in `ipc_reply_to` and may not
+  `recv` again until it replies (`recv` returns `-1`), so the caller cannot be lost.
+  `reply` copies four words into the caller and wakes it. If the server exits while it
+  owes a reply, the caller is woken with an error.
+- A blocked endpoint is woken with an error when the endpoint is destroyed, so nobody
+  waits forever on a dead peer.
+
+The lock discipline is worth stating because it is the classic deadlock: the endpoint
+lock is **never** held across `sched_schedule()`. A blocking operation enqueues itself
+under the lock, drops it, and only then switches (`sched_block_prepare` /
+`sched_block_finish`).
+
+## One Capability per Message
+
+`send` can carry one capability, named by an fd in the sender's table. At handoff the
+kernel resolves the sender's slot to its object and granted access, takes one reference,
+and inserts a handle with the **same grant** into the receiver's table. The receiver
+picks it up from `recv`'s `cap_out` argument. The sender's fd is unchanged.
+
+If the transfer fails (bad fd, full receiver table) the message is **not** delivered:
+the sender gets `-1` and the receiver is put back on the wait queue. That all-or-nothing
+rule is what lets a server trust that a request carrying a buffer capability really has
+one. `call` cannot carry a capability, which is why the server protocols use
+`send`/`recv` instead of `call`/`reply`.
+
+<Accordion title="endpoint read/write: the console protocol">
+
+An endpoint handle also works with ordinary `read(2)`/`write(2)`, which is what lets the
+console server be a normal process:
+
+- `write(fd, buf, len)` splits the buffer into messages of `{chunk length, up to
+  3*sizeof(uintptr_t) payload bytes}` and sends each synchronously. A failure after
+  some bytes were delivered returns the partial count, like a short device write.
+- `read(fd, buf, len)` blocks for one message and copies `word0` payload bytes out.
+  `word0 > len` is `-EINVAL` and the message is consumed -- there is no truncation.
+
+A capability carried by such a message has nowhere to go in `read(2)`, so it is closed;
+the console protocol never transfers any. `lseek` is `-ESPIPE`, `fstat` is `-EBADF`,
+`getdents64` is `-ENOTDIR`; `O_NONBLOCK` is accepted but endpoint I/O stays blocking.
+
+</Accordion>
+
+# Shared Memory
+
+A shm object owns one contiguous physical run of zeroed frames. It is not tied to one
+process: each mapping holds one reference to the object, recorded as a `VMA_KIND_SHM`
+node in the mapping task's VMA list (there is no separate mapping list any more).
+
+`shm_create(size)` installs a `READ|WRITE` descriptor; `shm_map(fd, vaddr, flags)` maps
+the frames at a page-aligned, fully unmapped address and takes the mapping reference;
+`shm_unmap(vaddr)` clears the PTEs and drops it. The frames are freed by the object's
+destroy callback only when the last **handle and** the last mapping are gone.
+
+<Feedback
+  icon
+  variant="warning"
+  title="Order matters at teardown"
+  description="process_release_mappings() must run before paging_destroy_dir(): otherwise the directory teardown would pmm_free the shm frames through their still-present user PTEs and corrupt the shared object. exec does it on the old directory and the reaper on the zombie directory."
+/>
+
+Two variants matter:
+
+- `dma_create(size)` is a shm object flagged DMA, owned by root with mode 0: only root
+  may create it, but once created the handle is a capability any receiver can use.
+  `dma_phys(fd)` returns its physical base and refuses plain shm objects, because a
+  physical-memory oracle would let a process aim a DMA-capable device it does not own.
+  It is safe for a DMA holder because there is no IOMMU: a process with a device and a
+  buffer can already program arbitrary bus addresses.
+- The display object adopts the framebuffer's physical run (`shm_adopt`) and exposes it
+  through the same mapping machinery. `SHM_MAP_UNCACHED` is honored on i386; riscv64
+  cannot express it through the current PTE flags.
+
+# Pipes
+
+A pipe is one object of type `pipe` holding a 4 KiB byte ring, one wait queue per
+direction and a lock. `pipe2()` installs two descriptors to the same object: the read end
+granted `READ`, the write end granted `WRITE`. The ring is shared, exactly like POSIX.
+
+End lifetime is tracked through the handle hooks: the last READ handle marks the read
+end closed (writers then get `-EPIPE`), the last WRITE handle marks the write end closed
+(readers get EOF). A reader with no data and a live writer blocks; a writer with a full
+ring blocks. `O_NONBLOCK` is a per-descriptor flag, so a non-blocking empty read or full
+write returns `-EAGAIN`.
+
+# How the Ring-3 Servers Use Them
+
+Every server follows the same shape:
+
+1. the shell calls `endpoint_create()` and `fork()`;
+2. the child `execve()`s the server with the server-side endpoint fd as an argument;
+3. the server publishes that endpoint as `/services/<name>` with `object_publish()`;
+4. clients resolve it with `service_open()` and speak the protocol over
+   `send`/`recv` (or `call`/`reply` when no capability is involved).
+
+The console is the exception: it is not a named service but the owner of the real
+0/1/2, and every program talks to it through endpoint `read`/`write`. The [ring-3
+servers page](/services/ring3-servers/) has the per-server details and the protocol
+headers.
+
+## The /services Direction
+
+`/services` is a root-owned directory created at boot, and publishing or unpublishing a
+name is root-only today. A published name is a weak reference: when the server closes
+its last handle, the object dies and the name disappears, so a stale service is never
+reachable. Opening a service applies the service object's own security -- an endpoint is
+owned by the uid that created it with mode ALL, so every client may open it.
+
+Per-service modes (a console endpoint only writable by one session, for example) and
+passing client credentials through IPC are explicitly future work. The remaining
+discovery gaps are listed on the [servers page](/services/ring3-servers/#discovery-today-and-what-remains).
+
+# Related Pages
+
+- [System Calls](/abi/syscalls/) - the numbers and argument order of 28..36, 47 and 85..87.
+- [VFS, Objects and File Descriptors](/fs/vfs/) - the filesystem objects behind descriptors.
+- [Threads & Futexes](/tasking/threads-and-futex/) - the other IPC-adjacent primitive.
+- [Security and Hardening](/security/hardening/) - the access model in the wider picture.
