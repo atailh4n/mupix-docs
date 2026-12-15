@@ -1,6 +1,7 @@
 ---
 title: "Multitasking & Scheduling"
-description: "How MUPIX creates processes, switches between them, preempts them with a timer, forks and execs them, and reaps them when they exit."
+description: "How MUPIX splits processes from threads, switches and preempts them on multiple CPUs, implements clone/futex for musl pthreads, forks and execs them, and reaps them when they exit."
+updatedAt: 2026-12-15
 ---
 
 import Table from '../../../components/DocTable.astro';
@@ -10,54 +11,56 @@ import Accordion from '../../../components/DocAccordion.astro';
 A single-tasking kernel runs one thing at a time and waits for it to finish. A
 multitasking kernel runs many things at once — or more precisely, switches between them
 fast enough that they appear to run simultaneously. This document explains how MUPIX
-implements multitasking: what a process is, how the kernel switches between processes, and
-how a hardware timer forces switches even when a process never voluntarily gives up the
-CPU.
+implements multitasking: what a process and a thread are, how the SMP scheduler switches
+between them, and how a hardware timer forces switches even when a thread never
+voluntarily gives up the CPU.
 
-## What is a Process?
+## Process vs. Thread
 
-From the CPU's perspective, a process is a saved set of register values plus a stack. When
-the CPU is "running process A", its registers hold A's values and ESP points at A's stack.
-Switching to B means saving A's registers, loading B's, and jumping to wherever B left
-off.
-
-MUPIX wraps this saved state in a **task descriptor**. There is now a single descriptor
-type:
+MUPIX separates the two concepts that POSIX calls a "process" and a "thread":
 
 ```c
-// kernel/include/kernel/task.h
-typedef sched_task_t task_t;   // one struct, two names
-```
-
-```c
-// kernel/include/kernel/sched.h
-typedef struct sched_task
-{
-    uint32_t pid;
-    task_state_t state;       // RUNNING, READY, BLOCKED, ZOMBIE
-    uint8_t priority;         // stored, not used by the policy
-    uint8_t time_slice;       // ticks remaining before preemption
-    uint32_t run_time;        // total ticks this task has run
-
-    void (*entry)(void);      // kernel entry point (kernel tasks)
-    struct regs *user_regs;    // saved frame for a forked user task
-    uint32_t esp;             // saved stack pointer (the context)
-    uint32_t stack_base;      // base of the task's kernel stack
-    uint32_t kernel_stack_top;
-
-    phys_addr_t page_dir;     // 0 = kernel address space
-    struct object_handle_table *objects; // fds; NULL for kernel tasks
-
+// kernel/include/kernel/process.h (abridged)
+typedef struct process {
+    uint32_t pid;          // thread-group id: the leader's tid
+    uint32_t leader_tid;
     uint32_t parent_pid;
-    int      exit_status;
-    int      has_exited;
-    uint32_t wake_tick;
+    int exit_status;
+    uint32_t refcount;     // threads + one identity reference
+    uint32_t thread_count;
+    char comm[PROCESS_COMM_LEN];
 
-    struct sched_task *next;  // circular ready queue
-} sched_task_t;
+    phys_addr_t page_dir;              // address space
+    struct object_handle_table *objects;
+    handle_t fd_map[FD_MAX];           // descriptor table
+    uint64_t fd_cloexec, fd_nonblock;
+
+    uint32_t uid, gid;
+    char cwd[VFS_PATH_MAX];
+
+    struct vma *vmas;                  // heap, mmap, stack, shm
+    uintptr_t brk_start, brk_current, brk_limit;
+    uintptr_t mmap_hint;
+} process_t;
 ```
 
-The four states form a simple state machine:
+A **process** owns everything POSIX shares between threads: the address space, the
+descriptor and handle tables, the VMA list, brk/mmap state, credentials and the working
+directory. A **thread** (`sched_task_t`) owns only the CPU state: its tid, kernel stack,
+saved user registers, FPU context and scheduling links. Every thread points at exactly one
+process through `proc`.
+
+The lifetime rule is a reference count of "threads that have not exited yet + 1". The
+`+1` is the process identity reference: it keeps the process (and its zombie leader task)
+alive after the last thread exits so the parent's `wait()` can still collect the status.
+The parent reaps the leader, which drops the last reference and frees the process.
+
+`getpid()` returns the thread-group id (the leader's tid) and `gettid()` the calling
+thread's own id.
+
+## Thread States
+
+A thread is always in one of four states:
 
 ```
          sched_add_task()
@@ -69,143 +72,65 @@ The four states form a simple state machine:
               ▼                                 │
           RUNNING ──── time slice expires ──────┘
               │
-              │  sched_sleep()  ──▶ BLOCKED ──▶ (wake_tick) ──▶ READY
+              │  sched_sleep()/IPC/futex ──▶ BLOCKED ──▶ (wake) ──▶ READY
               │
-              │  task_exit() / sys_exit
+              │  exit / exit_group
               ▼
            ZOMBIE ──▶ sched_wait_child() reaps it
 ```
 
-`BLOCKED` is now real: `sched_sleep()` puts the task there and `sched_tick()` wakes it when
-`system_ticks >= wake_tick`.
+`BLOCKED` covers sleep, IPC waits (endpoint send/recv/call), pipe reads/writes and futex
+waits. The timer or the waker moves the thread back to `READY`; it never wakes in the
+middle of a locked kernel section.
 
-## The Scheduler: Round Robin
+## The SMP Scheduler
 
-The scheduler lives in `kernel/mm/sched.c` and keeps a **circular linked list** of
-`sched_task_t` descriptors:
+The scheduler lives in `kernel/mm/sched.c`. It is a **round-robin SMP scheduler**:
 
-```
-current
-   │
-   ▼
-[boot task] ──▶ [init/shell] ──▶ [forked child] ──┐
-      ▲                                          │
-      └──────────────────────────────────────────┘
-```
+- one run queue per CPU (`struct cpu` in `arch/percpu.h`), a FIFO linked list;
+- one idle task per CPU;
+- a global task list (`all_tasks`) for `ps` and `wait`, a global sleep list and a global
+  list of timed waiters (futex timeouts);
+- a task is on at most one CPU at a time (`on_cpu = cpu index + 1`) and is never queued
+  while `on_cpu` is set.
 
-`sched_init()` bootstraps the scheduler with a descriptor for the currently running kernel
-flow (the one that has been executing since `boot.asm` called `arch_init()`):
+Two locks protect it: `sched_state_lock` (global state and every `on_cpu`/state
+transition) and each CPU's `queue_lock`. The lock order is always
+`sched_state_lock -> queue_lock`.
 
-```c
-void sched_init(void)
-{
-    sched_task_t *kernel_task = kmalloc(sizeof(sched_task_t));
-    memset(kernel_task, 0, sizeof(sched_task_t));
-
-    kernel_task->pid           = next_pid++;   // next_pid starts at 1
-    kernel_task->parent_pid    = 0;
-    kernel_task->state         = TASK_RUNNING;
-    kernel_task->priority      = 1;
-    kernel_task->time_slice    = 10;
-    kernel_task->page_dir      = 0;            // kernel address space
-
-    kernel_task->next = kernel_task;           // circular
-    ready_queue = kernel_task;
-    current     = kernel_task;
-}
-```
+New tasks are placed round-robin across the online CPUs (`pick_cpu()`). When a task blocks
+or exits, the next one is popped from that CPU's queue. `priority` is stored in the
+descriptor but the policy ignores it: this is plain round robin, and a thread can migrate
+to another CPU between time slices.
 
 <Feedback
   icon
   variant="info"
-  title="The boot task is PID 1"
-  description="PID 0 is conventionally reserved or unused. The kernel bootstrap task gets PID 1 from next_pid++. init and shell receive subsequent PIDs from the same counter (sched_alloc_pid). Unlike older MUPIX versions, user PIDs no longer start at 100."
+  title="The finish-switch discipline"
+  description="The outgoing task is enqueued by the task that runs next, after the switch, through sched_finish_switch(). A brand-new task calls the same helper at the start of task_bootstrap(). That is what makes it impossible for another CPU to pick up a task that is still executing here. The reaper also waits for on_cpu == 0 before freeing an address space."
 />
-
-### Picking the Next Task
-
-`sched_schedule()` walks the ring from the current task looking for the next `READY` one:
-
-```c
-void sched_schedule(void)
-{
-    sched_task_t *old  = current;
-    sched_task_t *next = current->next;
-
-    while (next != current) {
-        if (next->state == TASK_READY)
-            break;
-        next = next->next;
-    }
-
-    if (next != current && next->state == TASK_READY) {
-        if (old->state == TASK_RUNNING)
-            old->state = TASK_READY;
-        next->state = TASK_RUNNING;
-
-        if (next->kernel_stack_top)
-            tss_set_stack(next->kernel_stack_top);
-
-        /* Every space maps the kernel half, so the CR3 switch is safe
-         * before the stack switch. It also flushes the TLB. */
-        paging_switch(next->page_dir);
-
-        current = next;
-        switch_to_task(&old->esp, current->esp);
-    }
-    // else keep running the current task (panic if it is not runnable)
-}
-```
-
-Two things to notice:
-
-**`tss_set_stack(next->kernel_stack_top)`** — before switching to a task, the TSS `esp0`
-field must point at that task's kernel stack. When the task later makes a syscall or is
-interrupted, the CPU uses this value on the ring 0 transition. A stale `esp0` corrupts
-another task's kernel stack. The arch-i386 page covers the TSS.
-
-**`paging_switch(next->page_dir)`** — loads the next task's address space before the stack
-swap. Since every directory shares the kernel half, the code executing the switch remains
-mapped.
 
 ### The Timer: Preemption
 
-Without preemption, a task that never calls `task_yield()` would run forever. The PIT fires
-IRQ 0 at 100 Hz, and the dispatcher calls `sched_tick()`:
+Each CPU's timer fires at 100 Hz (the LAPIC timer on i386 once calibrated, the SBI timer on
+riscv64) and calls `sched_tick()`:
 
-```c
-void sched_tick(void)
-{
-    current->run_time++;
-    system_ticks++;
+- sleepers whose deadline passed become `READY`;
+- timed futex waiters whose deadline passed are unlinked and woken with `-ETIMEDOUT`;
+- a thread of a process that called `exit_group()` is retired here, at a safe point;
+- the running thread loses a tick from its 10-tick slice; at zero it is reset and
+  `need_resched` is set, and `sched_schedule()` runs.
 
-    // Wake up sleeping tasks
-    for (each task in the ring)
-        if (task->state == TASK_BLOCKED && system_ticks >= task->wake_tick)
-            task->state = TASK_READY;
-
-    if (current->time_slice > 0)
-        current->time_slice--;
-
-    if (current->time_slice == 0) {
-        current->time_slice = 10;
-        sched_schedule();
-    }
-}
-```
-
-Each task gets a slice of 10 ticks — about 100 ms. `priority` is stored on every descriptor
-but the policy ignores it; this is plain round robin.
+The idle task is never preempted, but it still calls `sched_schedule()` so work queued by
+another CPU is picked up.
 
 ## The Context Switch
 
-The context switch is implemented in `arch/i386/boot/switch.asm`:
+The arch-specific switch saves the callee-saved state on the old thread's stack and
+restores the new one:
 
 ```nasm
-%define SAVED_REGS_SIZE 16
-%define ARG_OLD_ESP (SAVED_REGS_SIZE + 4)
-%define ARG_NEW_ESP (SAVED_REGS_SIZE + 8)
-
+; arch/i386/boot/switch.asm
 switch_to_task:
     push ebp
     push ebx
@@ -225,35 +150,13 @@ switch_to_task:
     ret
 ```
 
-This is worth reading slowly because it is subtle.
+`mov [eax], esp` captures the entire context in one pointer. After `mov esp, edx` the CPU
+uses the new thread's stack; that thread was suspended at the same point, so the pops
+restore its registers and `ret` returns to wherever it last called the switch.
 
-**Before the switch**, the old task's stack looks like:
-
-```
-┌──────────────┐
-│   return addr│  ← where switch_to_task was called from
-│   new_esp    │  argument 2
-│   &old_esp   │  argument 1
-│   ebp        │  ← pushed by switch_to_task
-│   ebx        │
-│   esi        │
-│   edi        │  ← esp
-└──────────────┘
-```
-
-`mov [eax], esp` stores that stack pointer into the old task's `esp` field. The entire
-context is captured by that one pointer.
-
-**After `mov esp, edx`**, the CPU uses the new task's stack. That task was previously
-suspended at the same point inside `switch_to_task`, so `pop edi/esi/ebx/ebp` restore its
-registers and `ret` jumps back to wherever it last called the switch.
-
-<Feedback
-  icon
-  variant="warning"
-  title="A new task's first switch is different"
-  description="A brand-new task has never been through switch_to_task. task_create() and task_fork() pre-fill its stack so it looks like it was suspended here: a return address pointing at task_bootstrap, followed by placeholder register values. Its first ret therefore enters task_bootstrap."
-/>
+The riscv64 version in `arch/riscv64/kernel/switch.S` does the same with the RISC-V
+callee-saved registers. A brand-new thread's context is pre-filled so its first return
+lands in `task_bootstrap`.
 
 ## Kernel Stacks Are 32 KiB
 
@@ -264,127 +167,116 @@ lookup: `vfs_lookup()` alone needs ~10 KiB (the `VFS_MAX_DEPTH` component array 
 path buffers), and below it `fat32_vfs_lookup → dir_scan → vol_read` adds ~5 KiB. With the
 syscall frame that exceeds 16 KiB; 32 KiB leaves headroom.
 
-## Creating Tasks
+## Creating Threads and Processes
 
-`task_create(entry)` makes a **kernel-mode** task:
+`task_create(entry)` makes a **kernel-mode** thread:
 
-1. Allocate a `sched_task_t` and a 32 KiB kernel stack with `kmalloc`.
-2. Assign a PID with `sched_alloc_pid()`, set `page_dir = 0` (kernel address space) and a
-   time slice of 10.
-3. Pre-fill the stack for `switch_to_task`: return address `task_bootstrap`, then zeroed
-   EBP/EBX/ESI/EDI.
-4. `sched_add_task()` inserts it after the current task, so it runs on the next tick.
+1. Allocate a `sched_task_t` and a 32 KiB kernel stack.
+2. Assign a tid and create a process descriptor for it (kernel-only tasks get
+   their own process with no address space and root credentials).
+3. Pre-fill the stack for `switch_to_task`.
+4. `sched_add_task()` places it on a CPU's run queue.
 
-`task_bootstrap()` is the first code a new task runs:
+`task_bootstrap()` is the first code a new thread runs: it enables interrupts, calls
+`sched_finish_switch()`, resumes a forked child in ring 3 through its saved `user_regs`, or
+runs the kernel entry function.
 
-```c
-void task_bootstrap()
-{
-    asm volatile("sti");
-    sched_task_t *curr = sched_get_current();
+`fork` and the process-creating form of `clone` go through `process_create()`: a new
+`process_t` with a fresh pid, a cloned page directory (`paging_clone_dir`, eager copy, no
+COW), a duplicated descriptor/handle table, and a copy of credentials and cwd. The VMA
+list is cloned with the address space; shared-memory mappings are not inherited.
 
-    if (curr->user_regs)
-        enter_user_from_regs(curr->user_regs);  // a forked child resumes ring 3
+## Threads: clone, futex and musl pthreads
 
-    if (curr->entry)
-        curr->entry();                          // a kernel task
-    else
-        task_exit(0);
-}
-```
+`clone(flags, stack, ptid, ctid, tls)` (59) follows Linux's flag word:
 
-For a forked child, `user_regs` is the copied parent frame; `enter_user_from_regs()` builds a `popad + iret` frame with `eax = 0` (fork's return value in the child) and returns to ring 3.
+- `CLONE_THREAD` requires `CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND` and joins the
+  caller's process: same address space, descriptor table, cwd and credentials. The child
+  gets its own tid but the same pid.
+- Without `CLONE_THREAD` it is fork-like: a new process with a private copy of the
+  address space and a duplicated descriptor table.
+- `stack` is the child's user stack (`0` inherits the parent's); the kernel stack is
+  always fresh.
+- `CLONE_SETTLS` sets the child's `tp` on riscv64 (the only port with a thread pointer).
+- `CLONE_PARENT_SETTID`, `CLONE_CHILD_SETTID` and `CLONE_CHILD_CLEARTID` implement the
+  join protocol: at thread exit (or exec) the kernel writes 0 to `*ctid` and wakes futex
+  waiters on that word.
 
-## Entering User Mode
+`futex(uaddr, op, val, timeout, uaddr2, val3)` (63) is the kernel half of user-space
+locks. Wait queues are keyed by the **physical** address of the word, so threads and
+processes sharing a frame -- `CLONE_THREAD`, an shm mapping, a display mapping -- meet on
+the same queue even when their virtual addresses differ. `FUTEX_WAIT`, `WAKE`, `REQUEUE`,
+`WAIT_BITSET` and `WAKE_BITSET` are implemented; PI operations and robust lists are not.
 
-`enter_user_mode(entry_point)` is the one-way transition to ring 3:
-
-1. Ensure the current task has a handle table (`task_handle_table()`).
-2. Allocate a 32 KiB kernel stack and set both `current->kernel_stack_top` and the TSS
-   `esp0`.
-3. Map a 16 KiB user stack at `0xBFFFC000–0xBFFFFFFF` (4 frames, user+writable) and use
-   `0xBFFFFFF8` as the initial user ESP.
-4. Build an `iret` frame with user data selectors `0x23`, code selector `0x1B`, and
-   `IF` set, then `iret` into the entry point.
-
-`kmain()` calls `task_create(init_wrapper)`; `init_wrapper` creates `init`'s private
-address space, loads the ELF from MUPIXFS, and calls `enter_user_mode()`.
-
-## How fork() Works
-
-`sys_fork()` calls `task_fork(parent_regs)`, which creates a child that is a copy of the
-parent:
-
-1. Allocate and zero a child descriptor; assign a new PID and `parent_pid`.
-2. `paging_clone_dir(parent->page_dir)` — every user page is copied eagerly into a fresh
-   frame (no copy-on-write).
-3. Allocate a 32 KiB kernel stack and `struct regs`; copy the parent's frame and set
-   `child_regs->eax = 0`.
-4. If the parent has an object handle table, allocate one for the child and
-   `object_handle_table_duplicate()` it: every descriptor is a new slot in the child's
-   table referencing the **same objects** (same open file, same offset), with the same
-   handle values. Closing one side never closes the other.
-5. Build the `switch_to_task` frame and insert the child into the ring.
-6. Return the child's PID to the parent.
-
-<Feedback
-  icon
-  variant="warning"
-  title="Fork copies, it does not share"
-  description="Eager copying is correct but expensive: a large process duplicates all of its user memory on every fork. Copy-on-write would share frames until one side writes. MUPIX does not implement it yet."
-/>
+Together these are enough for **musl pthreads**: musl's `pthread_create` is `clone` with a
+TLS block and a stack, and `pthread_join` is the CLEARTID futex wait. The musl 1.2.5 port
+runs on riscv64 (`make musl` / `make musl-run`), and the in-tree `thtest`/`futextest`
+exercise the same primitives without musl.
 
 ## How execve() Works
 
 `task_execve(path, argv, envp)` replaces the current process image:
 
-1. `mupixfs_load_file(path)` finds the ELF. Note this uses the MUPIXFS name directly, not a VFS path, so only initrd names like `"shell"` work.
-2. `paging_create_user_dir()` builds a new address space; the descriptor is updated and `paging_switch()` installs it *before* loading, because `elf_load()` maps into the current directory.
-3. `elf_load()` maps each `PT_LOAD` segment into the private user half, rejecting segments below `0x1000` or at/above `KERNEL_VIRT_BASE`, copies file data and zeroes BSS.
-4. The old directory is destroyed (a no-op for the kernel directory).
-5. `enter_user_mode(entry)` enters ring 3.
+1. Resolve the path: the VFS on riscv64, the exact MUPIXFS basename on i386.
+2. De-thread the process: every other thread is retired.
+3. Build a new address space and load the ELF (`elf_load` for ELF32 on i386, the ELF64
+   loader on riscv64), rejecting segments below the lowest user page or at/above the
+   user limit.
+4. Build the initial stack: the path, `argv`/`envp` strings, 16 `AT_RANDOM` bytes, the auxv
+   array, `envp`, `argv` and `argc` (see `sdk/ABI.md` 2.4). The user stack has a random
+   offset (stack ASLR).
+5. Close every `FD_CLOEXEC` descriptor; the rest of the table survives.
+6. Enter ring 3 at the ELF entry point.
 
-Because exec modifies the current task in place, the PID and scheduler slot stay the same,
-and the handle table is kept across exec. Only the address space and the program change.
-
-`argv` and `envp` are accepted by the syscall but not dereferenced by the kernel yet.
+The pid, process identity and descriptor table stay the same; the address space and the
+program change. `argv`/`envp` are delivered now, and the libc `_start` passes them to
+`main`.
 
 ## Exit and Reaping
 
-`task_exit(status)` → `sched_exit(status)` marks the task `TASK_ZOMBIE`, records
-`exit_status`/`has_exited`, and reschedules immediately. The descriptor stays in the ring
-until its parent collects it.
+`exit(status)` (5) terminates the calling thread; the process exits when its last thread
+does. `exit_group(status)` (61) terminates every thread and records the status. A process
+with no live thread left becomes waitable: the leader task stays as a zombie until its
+parent collects it.
 
 `sched_wait_child(&status)` is the reaper:
 
-- If a child of the caller is a zombie (or has exited), it is unlinked and its resources
-  are freed: `paging_destroy_dir(page_dir)` (every user frame), the kernel stack, the
-  saved `user_regs`, the object handle table (closing every fd), and the descriptor. Its
-  PID is returned and the exit status written back.
-- If children exist but none has exited, it yields (`sched_schedule()`) and returns `-2`, so `sys_wait` loops.
-- If there are no children, it returns `-1`.
+- If a child process of the caller has exited, its leader is unlinked and its resources
+  are freed: `paging_destroy_dir(page_dir)`, the kernel stacks, the saved registers, the
+  handle table (closing every fd), the VMA list and the descriptor. Its pid is returned
+  and the exit status written back.
+- If children exist but none has exited, it yields (`sched_schedule()`) and checks again;
+  the loop stays inside `sched_wait_child`.
+- If there are no children, it returns `-1`, which `sys_wait` reports as `-ECHILD`.
 
-`sys_wait` validates the status pointer *before* reaping, so a bad pointer cannot lose the child's status.
+`sys_wait` validates the status pointer *before* reaping, so a bad pointer cannot lose the
+child's status.
 
-## Sleeping
+## The DAG Runner
 
-`sched_sleep(ticks)` sets `wake_tick = system_ticks + ticks`, marks the task `TASK_BLOCKED`
-and reschedules. The timer wakes it. This is a real blocking sleep now, not a yield loop.
+`kernel/dag/` is a small dependency-aware task-graph runner on top of the scheduler:
+`dag_add_node()`/`dag_add_edge()` build a graph with cycle detection, and `dag_run()`
+dispatches every ready node as a kernel thread, spreading the branches across the online
+CPUs. A join node is dispatched only after all of its dependencies finished. It is used by
+the boot demo (`ENABLE_DAG_DEMO=1`), not by the main scheduler; `dag_wait()` is a
+poll-yield loop because the demo runs before init exists.
 
-## The Full Boot Sequence for Multitasking
+## The Boot Sequence for Multitasking
 
 ```
 arch_init()
-  └─ sched_init()              create boot task (PID 1)
-       └─ kmain()
+  └─ sched_init()               the boot flow becomes CPU 0's idle task
+  └─ smp_init()                 start the APs (each gets its own idle task)
+       └─ kernel_main()
             ├─ object_init()
-            ├─ boot_mounts()   VFS / and /disk
-            └─ task_create(init_wrapper)
-                 └─ first timer tick → sched_schedule()
-                      └─ switch_to_task()  boot task → init_wrapper
-                           ├─ create init address space, load ELF
-                           └─ enter_user_mode() → ring 3
-                                └─ init execve("shell") → shell
+            ├─ boot_mounts()    VFS / and /disk
+            └─ arch_start_init()
+                 └─ task_create(init_wrapper)
+                      └─ first timer tick → sched_schedule()
+                           └─ switch_to_task()  boot task → init_wrapper
+                                ├─ create init address space, load ELF
+                                └─ enter_user_mode() → ring 3
+                                     └─ init execve("shell") → shell
 ```
 
 ## What Is Not Implemented Yet
@@ -398,24 +290,24 @@ arch_init()
         "Not present — fork eagerly copies every user page",
       ],
       [
-        "Threads",
-        "Not present — every task has one execution context",
-      ],
-      [
         "Signals",
-        "Not present — a faulting user task is simply killed",
+        "Not present — a faulting user thread is simply killed, and kill only terminates",
       ],
       [
-        "Priority scheduling",
-        "priority is stored but sched_schedule() ignores it",
+        "Priority scheduling / affinity",
+        "priority is stored but sched_schedule() ignores it; no CPU affinity",
       ],
       [
-        "execve of arbitrary VFS paths",
-        "mupixfs_load_file() is used directly; only initrd names work",
+        "Robust futexes, PI locks",
+        "Not implemented — a process that dies holding a futex lock leaves it locked",
       ],
       [
-        "argv / envp delivery",
-        "Accepted by the syscall but never copied into the new image",
+        "Per-thread errno",
+        "errno is a plain global in the in-tree libc (musl has its own TLS)",
+      ],
+      [
+        "Thread pointer on i386",
+        "No TLS: CLONE_SETTLS is ignored and errno stays global",
       ],
     ],
   }}
@@ -429,11 +321,11 @@ arch_init()
     rows: [
       [
         "syscalls",
-        "The int 0x80 interface — how fork, execve, exit, wait, sleep and the file calls reach the kernel from user space",
+        "The int 0x80 / ecall interface — how fork, clone, execve, exit, wait, futex and the file calls reach the kernel from user space",
       ],
       [
         "filesystem / vfs",
-        "How the initrd and the FAT32 disk are mounted, and how file descriptors are object handles",
+        "How the initrd and the FAT32 disk are mounted, and how descriptors are small integers over object handles",
       ],
     ],
   }}

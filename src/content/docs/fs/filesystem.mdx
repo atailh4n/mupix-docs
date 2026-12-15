@@ -1,6 +1,7 @@
 ---
 title: "MUPIXFS"
-description: "The custom initrd format MUPIX uses to ship user programs: how the image is structured in memory, how the kernel reads it, how it is exposed through the VFS at /, and how to add files to it."
+description: "The custom initrd format MUPIX uses to ship user programs: how the image is structured in memory, how the kernel reads it, how it is exposed through the VFS at /, and how to add files to it on i386 or inside the riscv64 kernel image."
+updatedAt: 2026-12-15
 ---
 
 import Table from '../../../components/DocTable.astro';
@@ -129,7 +130,7 @@ void mupixfs_init(void *mmap_addr)
 }
 ```
 
-The magic check (`memcmp` against `"MFF1"`) is the only validation. If it fails the kernel prints an error but does not panic — it continues booting without a filesystem. `kmain()` will then fail to load `init`, and the failure point is clear from the log.
+The magic check (`memcmp` against `"MFF1"`) is the only validation. If it fails the kernel prints an error but does not panic — it continues booting without a filesystem. `kernel_main()` will then fail to load `init`, and the failure point is clear from the log.
 
 `entries` is `base + 12`, the start of the entry table. `entries[i]` is valid for `i < header->num_files`.
 
@@ -165,7 +166,9 @@ void *mupixfs_load_file(const char *name, size_t *size)
 
 The search is a linear scan — O(N). The bounds check prevents a corrupted entry from making the ELF loader read past the end of the image. The function returns a **pointer directly into the image**; no copy is made, so callers must not write to it. That is safe because the initrd frames are reserved by the PMM and never reused.
 
-`execve` still uses this function directly, which is why it only accepts bare initrd names like `"shell"` rather than `/bin/shell`.
+`execve` uses this function directly on i386 (which is why it accepts bare initrd names like `"shell"` there), while riscv64 resolves the path through the VFS. Both are documented port differences: the initrd is mounted at `/` on both, so `/shell` is the VFS name of the same file.
+
+On riscv64 there is no initrd module: the same MUPIXFS image is embedded in the kernel binary as a `const` array in `.rodata` (see `arch/riscv64/include/arch/initrd.h`) and `kernel_main()` parses it from there.
 
 ## MUPIXFS Through the VFS
 
@@ -179,7 +182,7 @@ MUPIXFS is also mounted at `/` as a VFS filesystem (`mupixfs_fs_type`). The adap
 - `stat()` reports the generic inode fields;
 - `write`/`create`/`unlink`/`mkdir` are `NULL` — the initrd is read-only.
 
-Inode modes are `0555` for the root directory and `0444` for files, but they are informational: the VFS does not enforce permissions yet. The VFS page covers the mount table and inode model.
+Inode modes are `0555` for the root directory and `0444` for files, owned by root/root. The VFS now enforces Unix permission bits against the caller's effective uid/gid (root bypasses the check), so the initrd is traversable and readable by everyone and writable by no one. The VFS page covers the mount table, inode model and permission check.
 
 ## How mkmupixfs Builds an Image
 
@@ -195,7 +198,8 @@ A manual invocation looks like:
 ```bash
 ./build/host/mkmupixfs mupixfs.img \
     build/i386/user/init/init build/i386/user/shell/shell \
-    build/i386/user/dmesg/dmesg build/i386/user/ps/ps build/i386/user/mem/mem
+    build/i386/user/ls/ls build/i386/user/cat/cat \
+    build/i386/user/consrv/consrv build/i386/user/ps/ps
 ```
 
 ### What mkmupixfs Does
@@ -298,8 +302,9 @@ $(BARCH)/user/yourprog/yourprog.o: user/yourprog/yourprog.c
 **3.** Add `user/yourprog/yourprog` to `USER_PROGRAMS_SRC`. It is then packed into
 `mupixfs.img` automatically.
 
-**4.** Run it from user space with `execve("yourprog", ...)`. MUPIXFS looks files up by
-base filename, so `"yourprog"` is the correct name regardless of the build path.
+**4.** Run it from user space with `execve("yourprog", ...)` on i386 or
+`execve("/yourprog", ...)` on riscv64 (VFS path resolution). MUPIXFS looks files up by
+base filename on i386, so `"yourprog"` is the correct name regardless of the build path.
 
 <Feedback
   icon
@@ -319,7 +324,7 @@ base filename, so `"yourprog"` is the correct name regardless of the build path.
       ["Read-only", "No write API. Files cannot be created or modified at runtime."],
       ["No directories", "All files live in one flat root directory."],
       ["Linear search", "Both load_file and the VFS lookup scan entries one by one."],
-      ["No enforced permissions", "Mode bits (0444/0555) are reported but the VFS does not check them."],
+      ["Short names", "Entry names are at most 63 bytes plus the NUL; longer names are truncated by mkmupixfs and never found."],
       ["No file removal", "mkmupixfs always builds a fresh image from scratch."],
       ["32-bit offsets", "Maximum image size is 4 GB."],
     ],
@@ -333,7 +338,7 @@ base filename, so `"yourprog"` is the correct name regardless of the build path.
     headers: [{ content: "Page" }, { content: "What it covers" }],
     rows: [
       ["vfs", "The mount table, inodes, files, object handles and the fd layer"],
-      ["fat32", "The block layer, the ATA disk driver, and the read-only FAT32 driver mounted at /disk"],
+      ["fat32", "The block layer, the ATA/virtio-blk drivers, and the read/write FAT32 driver mounted at /disk"],
       ["init-and-shell", "How init, shell and the other programs use open/read/write/readdir/stat"],
     ],
   }}

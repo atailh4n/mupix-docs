@@ -1,6 +1,7 @@
 ---
 title: "VFS, Objects and File Descriptors"
-description: "How MUPIX's Unix-style virtual filesystem switch mounts filesystems, resolves paths and manages inodes, and how NT-style objects turn open files into generation-checked descriptor handles."
+description: "How MUPIX's Unix-style virtual filesystem switch mounts filesystems, resolves paths, enforces permissions and manages inodes, and how NT-style objects back the small-integer file descriptors users see."
+updatedAt: 2026-12-15
 ---
 
 import Table from '../../../components/DocTable.astro';
@@ -16,43 +17,36 @@ plus the file-descriptor layer that connects them.
 
 A filesystem registers a `vfs_fs_type_t`. Mounting it creates a `vfs_super_t` (one
 mounted instance) whose root is a `vfs_inode_t`. Inodes carry a small generic header
-(type, size, mode, link count, reference count) plus filesystem-private data and a table of
-inode operations.
+(type, size, mode, owner, link count, reference count) plus filesystem-private data and a
+table of inode operations.
 
 ```c
-// kernel/include/kernel/vfs.h
+// kernel/include/kernel/vfs.h (abridged)
 typedef struct vfs_inode {
     uint32_t ino;
     vfs_node_type_t type;      // VFS_FILE or VFS_DIR
     uint32_t size;
-    uint32_t mode;
+    uint32_t mode;             // Unix permission bits
+    uint32_t uid, gid;         // owner
     uint32_t nlink;
     uint32_t refcount;
     struct vfs_super *sb;
     const vfs_inode_ops_t *ops;
     void *data;                // owned by the filesystem
+    spinlock_t lock;
 } vfs_inode_t;
-
-typedef struct vfs_super {
-    const struct vfs_fs_type *type;
-    block_device_t *dev;
-    vfs_inode_t *root;
-    const vfs_super_ops_t *ops;
-    void *data;
-    struct vfs_super *next;
-    char mount_path[VFS_PATH_MAX];
-    uint32_t open_files;
-} vfs_super_t;
 
 typedef struct vfs_file {
     vfs_inode_t *inode;
-    uint32_t pos;              // read offset
+    uint32_t pos;              // read/write offset
     uint32_t flags;
+    spinlock_t lock;
 } vfs_file_t;
 ```
 
-Inode operations are `lookup`, `readdir`, `read`, `write`, `stat`, plus `create`, `unlink`
-and `mkdir` hooks that exist in the interface but are `NULL` in every current filesystem.
+Inode operations are `lookup`, `readdir`, `read`, `write`, `stat`, `create`, `unlink`,
+`mkdir` and `truncate`. MUPIXFS implements the read side; FAT32 implements all of them
+(except a future `rmdir`).
 
 <Feedback
   icon
@@ -68,28 +62,35 @@ and `mkdir` hooks that exist in the interface but are `NULL` in every current fi
 - `/` must be the first mount.
 - A duplicate mount path is rejected.
 - For any other path, the parent directory must exist in an already-mounted filesystem.
-- The final component **may not exist** yet: directories cannot be created in the root filesystem, so a mount point is allowed to be absent. `vfs_lookup()` checks mounted paths before asking the parent filesystem for a component, which is why `/disk` resolves even when the initrd has no `disk` entry.
+- The final component **may not exist** yet: a mount point is allowed to be absent.
+  `vfs_lookup()` checks mounted paths before asking the parent filesystem for a
+  component, which is why `/disk` resolves even when the initrd has no `disk` entry.
 
-At boot, `kernel/main.c` does:
+At boot, `kernel/main.c` does roughly:
 
 ```c
 vfs_init();
 
-rc = vfs_mount("/", &mupixfs_fs_type, NULL);     // initrd
+rc = vfs_mount("/", &mupixfs_fs_type, NULL);      // initrd
 ...
 disk = block_first();
-rc = vfs_mount("/disk", &fat32_fs_type, disk);   // first ATA disk, if FAT32
+boot_mount_disk(disk);                            // /disk, FAT32 (whole disk or a partition)
 ```
 
-Exactly one line is printed per mount point, and the boot disk is mounted only here (there is no second standalone FAT32 probe).
+Exactly one line is printed per mount point. The disk mount goes through the partition
+scanner, so a FAT32 volume inside an MBR/GPT disk is found too (the FAT32 page covers it).
 
 ### Path Resolution
 
-Paths are absolute, `/`-separated, and normalized **lexically** before the walk:
+Paths are absolute or relative, `/`-separated, and normalized **lexically** before the
+walk:
 
 - repeated `/` and a trailing `/` collapse;
 - `.` is skipped;
 - `..` pops a component and never goes above `/`.
+
+A relative path resolves against the calling process's working directory (`chdir` /
+`getcwd` / `fchdir`; `fork` copies it, `exec` keeps it).
 
 Components are at most `VFS_NAME_MAX` (255) bytes, the whole path is shorter than
 `VFS_PATH_MAX` (1024), and at most `VFS_MAX_DEPTH` (32) components are allowed. There are
@@ -101,15 +102,31 @@ internal parent.
 accumulated path equals a mount path. It returns a **referenced** inode; callers release it
 with `vfs_inode_dereference()`.
 
+### Permissions
+
+Every inode carries a Unix mode and an owner uid/gid. The VFS checks the classic
+owner/group/other `rwx` bits (read 4, write 2, execute 1) against the caller's effective
+uid/gid:
+
+- root (uid 0) bypasses the check;
+- else owner bits if `inode.uid == uid`;
+- else group bits if `inode.gid == gid`;
+- else other bits.
+
+There is no supplementary group list, so exactly one gid is consulted. Creating,
+removing and making directories requires write + execute on the parent; opening requires
+read and/or write on the file per the access mode. MUPIXFS is root-owned `0555`/`0444`;
+FAT32 is root-owned `0755`/`0644`.
+
 ### Open Files and Directories
 
-`vfs_open()` resolves a path and allocates a `vfs_file_t` with `pos = 0`. A directory opens
-as a file too, which is what makes `readdir` possible.
+`vfs_open()` resolves a path, checks permissions and allocates a `vfs_file_t` with
+`pos = 0`. A directory opens as a file too, which is what makes `readdir` possible.
 
 - `vfs_read()` rejects directories, requires the file to have been opened readable, and
   advances `pos` by the bytes returned.
 - `vfs_write()` is the mirror image; it returns `VFS_ERR_READ_ONLY` when the inode has no
-  write operation.
+  write operation. `O_APPEND` starts every write at the current inode size.
 - `vfs_readdir()` reads entry `file->pos` and advances it by one; it returns
   `VFS_ERR_NOT_FOUND` at the end.
 - `vfs_stat()` asks the inode's `stat` operation, or falls back to the generic fields.
@@ -120,8 +137,11 @@ referenced elsewhere.
 ### Status Codes
 
 Errors are negative: `VFS_ERR_INVALID`, `NOT_FOUND`, `NOT_DIR`, `IS_DIR`, `NO_MOUNT`,
-`EXISTS`, `BUSY`, `NO_MEMORY`, `IO`, `NAME`, `TOO_DEEP`, `READ_ONLY`, `NOT_EMPTY` (the last
-two reserved for the write phase).
+`EXISTS`, `BUSY`, `NO_MEMORY`, `IO`, `NAME`, `TOO_DEEP`, `READ_ONLY`, `NOT_EMPTY`,
+`NO_SPACE` and `ACCESS` (permission denied, distinct from read-only).
+
+`kernel/syscall/errno.c` maps these internal codes onto the ABI's negative errno values at
+the syscall boundary, so user space sees Linux numbers (`-ENOENT`, `-EACCES`, ...).
 
 ## The Object Manager
 
@@ -146,7 +166,8 @@ a `vfs_file` object has `parse = NULL` and a destroy callback that closes its `v
 
 Key properties:
 
-- **Names are weak references.** Naming an object does not raise its refcount, and destroying the object unlinks its name. Handles keep objects alive, names do not.
+- **Names are weak references.** Naming an object does not raise its refcount, and
+  destroying the object unlinks its name. Handles keep objects alive, names do not.
 - **One name per object** in this version; hard links are a later extension.
 - **Handles are generation-checked.** A handle is `(generation << 16) | slot`:
 
@@ -155,10 +176,14 @@ Key properties:
 #define OBJECT_HANDLE_GENERATION(h) ((uint32_t)(h) >> 16)
 ```
 
-  A handle resolves only while both the slot and its generation match, so a stale handle never reaches a reused slot. The generation is 16 bits and wraps after 65535 reuses; widening handles is a later extension.
-
-- **Access is decided once, at open.** Owners get `OBJECT_ACCESS_ALL`; everyone else gets `security.mode`. Later checks only compare the requested mask against the granted mask stored in the slot.
-- **The handle table has 64 slots**, and slot 0 is never allocated.
+  A handle resolves only while both the slot and its generation match, so a stale handle
+  never reaches a reused slot. The generation is 16 bits and wraps after 65535 reuses;
+  widening handles is a later extension.
+- **Access is decided once, at open.** Owners get `OBJECT_ACCESS_ALL`; everyone else gets
+  `security.mode`. Later checks only compare the requested mask against the granted mask
+  stored in the slot.
+- **The handle table has 64 slots**, and slot 0 is never allocated. This is an
+  implementation limit, not an ABI promise.
 
 `object_open()` resolves a path from a root directory and installs a handle;
 `object_from_handle()` resolves a handle to a borrowed object with an access check;
@@ -166,44 +191,35 @@ Key properties:
 `object_handle_table_duplicate()` copies every handle into a new table with a new
 reference per object (used by fork).
 
-## File Descriptors: Object Handles over VFS Files
+## File Descriptors: Small Integers over Object Handles
 
 `kernel/fs/fd.c` connects the two layers. Every open descriptor owns exactly one
-`vfs_file` object whose body holds a `vfs_file_t`:
+`vfs_file` object whose body holds a `vfs_file_t`, but the **user-visible fd is not the
+handle**:
 
-```c
-typedef struct vfs_file_body {
-    vfs_file_t *file;
-} vfs_file_body_t;
-
-static object_type_t vfs_file_object_type = {
-    .name = "vfs_file",
-    .parse = NULL,          // a file cannot contain a path
-    .destroy = vfs_file_destroy,   // closes the vfs_file exactly once
-};
-```
-
+- The process descriptor table (`process_t::fd_map[]`) holds `FD_MAX` (64) entries. An
+  fd is an index into it, allocated lowest-free-first and reused after close.
+- `FD_CLOEXEC` and `O_NONBLOCK` live in two 64-bit bitmaps indexed by fd number;
+  `fcntl` manipulates them.
 - `fd_open()` resolves the path with `vfs_open()`, creates the object, chooses handle
-  access (read, plus write if the file was opened writable), and inserts it into the
-  current task's table. It returns the handle value as an `int`.
-- `fd_read()`/`fd_write()` resolve the fd with the required access, check the object type,
-  and call the VFS.
-- `fd_close()` type-checks the handle before closing it, so a non-file handle is never
-  consumed.
-- `fd_readdir()` and `fd_stat_path()` expose directory iteration and path-based stat
-  (`sys_stat` names a path, so there is no fd-based stat).
+  access (read, plus write if the file was opened writable), and stores the handle in the
+  table. It returns the index as an `int`.
+- `fd_read()`/`fd_write()` resolve the fd to the handle with the required access, check
+  the object type, and call the VFS. `fd_close()` type-checks before closing.
+- `fd_readdir()` and `fd_stat()` expose directory iteration and fd-based stat.
+  `getdents64` returns Linux `dirent64` records.
 
-**Sharing:** the object, not the slot, is the unit of sharing. Fork duplicates the handle
-into a new table: a fresh slot holding one more reference to the *same* object. Parent and
-child therefore share the same `vfs_file_t` and read offset, exactly like POSIX
-fork/dup inheritance, while closing one side only drops its own handle. The destroy
-callback closes the file when the last handle goes away (or when the table is destroyed at
-reap).
+**Sharing:** the object, not the slot, is the unit of sharing. `fork` duplicates the table:
+a fresh slot holding one more reference to the *same* object. Parent and child therefore
+share the same `vfs_file_t` and read offset, exactly like POSIX fork/dup inheritance, while
+closing one side only drops its own handle. The destroy callback closes the file when the
+last handle goes away (or when the table is destroyed at reap).
 
-**Descriptor values are not sequential.** Because the generation lives in the high 16 bits,
-a descriptor might be `0x00010003`. User space must treat it as opaque: test `fd < 0` and
-pass it back unchanged. Fds 1 and 2 are not handles at all; the write syscall treats them
-as console special cases.
+**Descriptor values are sequential small integers.** `dup`/`dup2`/`dup3`, `pipe2` and
+`fcntl(F_DUPFD)` install new table entries; a descriptor might be 0, 1, 2, 3, ... or a
+reused low number. User space still treats it as opaque: test `fd < 0` and pass it back
+unchanged. Fds 1 and 2 are ordinary console descriptors, not special cases in the write
+path.
 
 ## Limits
 
@@ -212,12 +228,12 @@ as console special cases.
     headers: [{ content: "Limit" }, { content: "Why" }],
     rows: [
       [
-        "Permissions are stored, not enforced",
-        "mode exists on every inode but tasks carry no uid/gid yet",
+        "64 descriptors per process",
+        "FD_MAX is a fixed table size; it may grow, so handle -EMFILE",
       ],
       [
-        "Read-only namespace",
-        "create/unlink/mkdir are NULL hooks; MUPIXFS and FAT32 cannot be modified",
+        "64 handles per process",
+        "OBJECT_HANDLE_TABLE_CAPACITY is fixed",
       ],
       [
         "Mount point may not exist",
@@ -232,8 +248,8 @@ as console special cases.
         "At generation 0x8000 (32767 reuses of a slot) the int cast turns negative; it wraps to 1 after 65535",
       ],
       [
-        "64 handles per process",
-        "OBJECT_HANDLE_TABLE_CAPACITY is fixed",
+        "No rmdir",
+        "unlink removes files; VFS_ERR_NOT_EMPTY exists for a future directory removal",
       ],
     ],
   }}
@@ -246,7 +262,7 @@ as console special cases.
     headers: [{ content: "Page" }, { content: "What it covers" }],
     rows: [
       ["filesystem", "The MUPIXFS initrd format that backs /"],
-      ["fat32", "The block layer, ATA driver and the FAT32 filesystem that backs /disk"],
+      ["fat32", "The block layer, ATA/virtio-blk and the FAT32 filesystem that backs /disk"],
       ["syscalls", "The user-visible open/read/write/close/readdir/stat interface"],
     ],
   }}

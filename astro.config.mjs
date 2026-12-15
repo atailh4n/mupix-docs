@@ -9,7 +9,7 @@ export default defineConfig({
 		starlight({
 			title: 'MUPIX Docs',
 			description:
-				'Documentation for MUPIX, an educational operating system for x86 (i386).',
+				'Documentation for MUPIX, an educational operating system for i386 and riscv64.',
 			logo: {
 				src: './src/assets/mupix-logo.svg',
 				alt: 'MUPIX',

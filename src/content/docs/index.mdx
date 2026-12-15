@@ -1,10 +1,11 @@
 ---
 title: MUPIX
-description: Learn how MUPIX, an educational microkernel, documented from boot to shell.
+description: Learn how MUPIX, an educational operating system, is built from boot to shell on i386 and riscv64.
 template: splash
+updatedAt: 2026-12-15
 hero:
   title: MUPIX
-  tagline: An educational microkernel for x86 (i386), documented from boot to shell.
+  tagline: An educational operating system for i386 and riscv64, documented from boot to shell.
   image:
     file: ../../assets/mupix-logo.svg
   actions:
@@ -21,10 +22,11 @@ hero:
 ---
 
 import { Card, CardGrid } from '@astrojs/starlight/components';
+import Kreosus from '../../components/Kreosus.astro';
 
-MUPIX is a small, readable kernel project built to make kernel internals easier
-to understand. Explore the boot process, memory management, scheduling, system calls,
-filesystems, and user space.
+MUPIX is a small, readable operating system project built to make kernel
+internals easier to understand. Explore the boot process, memory management,
+scheduling, system calls, filesystems, ring-3 servers and user space.
 
 ## Explore the docs
 
@@ -33,6 +35,12 @@ filesystems, and user space.
 		Get an overview of MUPIX and the concepts covered in these docs.
 	</Card>
 	<Card title="Get Started" icon="rocket" href="/get-started/">
-		Build the kernel and boot it in QEMU.
+		Build the kernel and boot it in QEMU on either architecture.
 	</Card>
 </CardGrid>
+
+## Support the project
+
+If the docs or the code are useful to you, you can support MUPIX on Kreosus:
+
+<Kreosus />

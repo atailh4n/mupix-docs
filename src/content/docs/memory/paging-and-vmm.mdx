@@ -1,6 +1,7 @@
 ---
 title: "Paging & Virtual Memory"
-description: "How MUPIX runs in the higher half: x86 two-level paging, the direct map at 0xC0000000, per-process page directories with a shared kernel half, paging_switch as the only CR3 writer, and validated user pointers."
+description: "How MUPIX runs in the higher half on both ports: i386 two-level paging and riscv64 Sv39, the direct map, per-process page directories with a shared kernel half, the address-space switch, and validated user pointers."
+updatedAt: 2026-12-15
 ---
 
 import Table from '../../../components/DocTable.astro';
@@ -9,8 +10,8 @@ import Accordion from '../../../components/DocAccordion.astro';
 
 Before any C code in MUPIX can safely use a pointer, the kernel must tell the CPU how to
 translate addresses. That translation mechanism is **paging**. This document explains what
-paging is, how the x86 hardware implements it, and exactly what MUPIX does to set it up
-today.
+paging is, how i386 and riscv64 implement it, and what MUPIX does to set it up. The i386
+walkthrough is the detailed one; riscv64 gets its own section with the Sv39 differences.
 
 ## What is Paging?
 
@@ -37,9 +38,9 @@ things possible:
   description="The kernel is linked at 0xC0100000 and loaded at 0x100000. Physical memory is reached through a direct map at 0xC0000000 + phys, and each process has a private user half. The old identity-mapped, single-address-space design is gone."
 />
 
-## How x86 Paging Works
+## How i386 Paging Works
 
-x86 uses a **two-level page table** structure. Every virtual address is split into three
+i386 uses a **two-level page table** structure. Every virtual address is split into three
 fields:
 
 ```
@@ -83,16 +84,40 @@ They are defined in `arch/i386/include/arch/paging.h`:
 #define PAGING_PAGE_PCD     0x10
 ```
 
+## How riscv64 Paging Works (Sv39)
+
+riscv64 uses **Sv39**: 39-bit virtual addresses with three levels of 4 KiB page tables
+(root, middle, leaf), selected by `satp` (which holds the root table's physical address
+and an address-space ID). A virtual address is split into three 9-bit indices plus the
+12-bit offset. Leaf PTEs carry `V` (valid), `R`/`W`/`X` (permissions), `U` (user), `G`,
+`A` (accessed) and `D` (dirty); a PTE without `R`/`W`/`X` points at the next level.
+
+Sv39 addresses are sign-extended: the lower canonical half `[0, 0x4000000000)` is user
+space (`USER_TOP`), the upper half holds the kernel. MUPIX's layout:
+
+```c
+#define KERNEL_VIRT_BASE 0xFFFFFFFF80000000ULL  // kernel image
+#define DIRECT_MAP_BASE  0xFFFFFFC000000000ULL  // direct map: BASE + physical
+#define USER_TOP         0x4000000000ULL        // user half limit
+```
+
+Supervisor code may only touch user pages when `sstatus.SUM` is set, so the copy helpers
+bracket user accesses with it. riscv64 maps the final R/W/X permissions directly from the
+ELF flags. i386 without PAE has no NX bit, so its W^X policy is enforced as read-only
+kernel text (W^X means "never both writable and executable" only where the hardware can
+express it). On riscv64 the direct map is R+W with X cleared once the higher-half hand-off
+is done.
+
 ## Address Layout
 
-The whole kernel is written around one constant offset, defined in
+On i386 the kernel is written around one constant offset, defined in
 `arch/i386/include/arch/memlayout.h`:
 
 ```c
 #define KERNEL_VIRT_BASE  0xC0000000u   // direct-map base
 #define KERNEL_PHYS_BASE  0x100000u     // where the kernel is loaded
 #define KERNEL_VIRT_START (KERNEL_VIRT_BASE + KERNEL_PHYS_BASE) // 0xC0100000
-#define DIRECT_MAP_LIMIT  0x40000000u   // 1 GiB of physical address space
+#define DIRECT_MAP_LIMIT  0x38000000u   // 896 MiB of physical address space
 
 #define phys_to_virt(p) ((void *)(uintptr_t)((uint32_t)(uintptr_t)(p) + KERNEL_VIRT_BASE))
 #define virt_to_phys(p) ((uint32_t)(uintptr_t)(p) - KERNEL_VIRT_BASE)
@@ -102,21 +127,27 @@ The whole kernel is written around one constant offset, defined in
 0x00000000  ┌──────────────────────────┐
             │  physical memory         │
             │  (direct-mapped window)  │
-0x40000000  ├──────────────────────────┤  ← DIRECT_MAP_LIMIT
-            │  not managed on i386     │
+0x38000000  ├──────────────────────────┤  ← DIRECT_MAP_LIMIT (896 MiB)
+            │  not managed             │
             └──────────────────────────┘
 0xC0000000  ┌──────────────────────────┐
             │  direct map: 0xC0000000+p│
 0xC0100000  ├──────────────────────────┤  ← kernel image (linked here)
             │  kernel text/data/bss    │
-            └──────────────────────────┘
-0xFFFFFFFF
+0xF8000000  ├──────────────────────────┤  ← device MMIO window begins
+            │  uncached device mappings│  (128 MiB, arch/mmio.h)
+0xFFFFFFFF  └──────────────────────────┘
 ```
 
+The last 128 MiB of the kernel half are reserved for device MMIO (LAPIC/IOAPIC, PCI
+BARs) because those registers live far above any RAM a 32-bit direct map could cover.
+On riscv64 the equivalent constants are the Sv39 ones shown above, and `phys_to_virt`
+uses `DIRECT_MAP_BASE`.
+
 Every dereference of a physical address goes through `phys_to_virt()`. The inverse,
-`virt_to_phys()`, is only valid for pointers in the direct map. These are macros, not
-functions, so they remain constant expressions usable in static initializers (for example
-the VGA text buffer).
+`virt_to_phys()`, is only valid for pointers in the direct map. On i386 these are macros,
+not functions, so they remain constant expressions usable in static initializers (for
+example the VGA text buffer).
 
 The page directory index of `0xC0000000` is 768, which is why the kernel half is PDE
 768–1023: exactly the top 1 GiB of the 4 GiB address space.
@@ -181,8 +212,8 @@ The kernel checks that `phys_to_virt(0x1000)` is mapped, that the VGA address is
 **and uncached**, and only then publishes the directory:
 
 ```c
-kernel_page_dir = dir;
 kernel_dir_phys = dir_phys;
+this_cpu()->page_dir = dir;
 ```
 
 ### 4. Load CR3
@@ -218,14 +249,14 @@ Any failure panics with a precise message rather than faulting mysteriously late
 ## map_page: Mapping Individual Pages
 
 Once paging is active, new mappings are created with `map_page()`, which operates on the
-directory currently loaded in CR3 (`kernel_page_dir`):
+directory currently loaded in this CPU's CR3 (`paging_current_dir()`):
 
 ```c
 void map_page(uint32_t vaddr, uint32_t paddr, uint32_t flags)
 {
     const uint32_t pd_idx = vaddr >> 22;
     const uint32_t pt_idx = (vaddr >> 12) & 0x3FF;
-    uint32_t *page_dir = kernel_page_dir;
+    uint32_t *page_dir = paging_current_dir();
 
     if (page_dir == NULL)
         panic("map_page: paging not initialized");
@@ -270,8 +301,9 @@ address.
 
 ## Per-Process Address Spaces
 
-Every task descriptor carries `page_dir`, the physical address of its directory (`0`
-means the kernel address space). The paging API manages them:
+Every `process_t` owns `page_dir`, the physical address of its directory (`0` means the
+kernel address space); its threads share it. The paging API manages them (the names are
+the same on both ports, with riscv64's Sv39 tables behind them):
 
 <Table
   data={{
@@ -291,7 +323,7 @@ means the kernel address space). The paging API manages them:
       ],
       [
         "paging_switch(dir)",
-        "Points kernel_page_dir at dir (0 selects the kernel directory), skips the write if already active, otherwise writes CR3. The only CR3 writer outside paging_init().",
+        "Selects dir for this CPU (0 selects the kernel directory), skips the write if already active, otherwise loads CR3 on i386 or satp on riscv64. The address-space switch used by the scheduler.",
       ],
       [
         "paging_kernel_dir_phys()",
@@ -305,9 +337,9 @@ The sharing rule is the heart of the design: **the kernel half is shared by refe
 user half is private.** A process can never see or modify another process's user pages, but
 every address space can always reach the kernel's direct map and code.
 
-`sched_schedule()` calls `paging_switch(next->page_dir)` before switching stacks. Every
-space maps the kernel half, so the CR3 switch is safe at that point and also flushes the
-TLB.
+`sched_schedule()` calls `paging_switch(next->proc->page_dir)` before switching stacks.
+Every space maps the kernel half, so the switch is safe at that point and also flushes
+the TLB.
 
 ## User-Pointer Validation
 
@@ -324,14 +356,14 @@ bool paging_user_range_ok(uint32_t addr, size_t len, bool write)
     if (addr >= KERNEL_VIRT_BASE || len > (size_t)(KERNEL_VIRT_BASE - addr))
         return false;
 
-    if (kernel_page_dir == NULL)
+    if (paging_current_dir() == NULL)
         return false;
 
     const uint32_t last = addr + (uint32_t)len - 1;
 
     for (uint32_t page = addr & ~0xFFFu;; page += 0x1000)
     {
-        const uint32_t pde = kernel_page_dir[page >> 22];
+        const uint32_t pde = paging_current_dir()[page >> 22];
         if (!(pde & PRESENT) || !(pde & USER))
             return false;
         if (write && !(pde & RW))
@@ -362,13 +394,18 @@ Key properties:
 - It has no side effects and allocates nothing, so it is safe in a syscall or a fault
   handler.
 
+On riscv64 the same check takes a `uintptr_t` address and bounds the range by `USER_TOP`
+instead of `KERNEL_VIRT_BASE`; it walks the Sv39 tables and the subtraction-form rule is
+identical.
+
 `strncpy_from_user()` validates page by page while copying, so a valid string ending at the
 edge of a mapping is not rejected.
 
 ## The Virtual Memory API
 
-`kernel/mm/vm.c` sits above `paging.c` and provides a cleaner interface the rest of the
-kernel uses:
+On i386, `kernel/mm/vm.c` sits above `paging.c` and provides a cleaner interface the rest
+of the kernel uses (riscv64 handles its faults in `arch/riscv64/kernel/trap.c` and uses
+the paging functions directly):
 
 <Table
   data={{
@@ -376,7 +413,7 @@ kernel uses:
     rows: [
       [
         "vm_init()",
-        "Verifies kernel_page_dir is set up. Panics if paging_init() was not called first.",
+        "Verifies the kernel directory is set up. Panics if paging_init() was not called first.",
       ],
       [
         "vm_map_page(vaddr, paddr, flags)",
@@ -447,7 +484,7 @@ The error code bits are still useful for diagnosis:
   description="A fault is never resolved productively: user faults terminate the task and kernel faults panic. Demand paging (loading pages from disk on first access), copy-on-write (sharing pages after fork until one writes) and automatic stack growth are natural extensions for MUPIX."
 />
 
-## Memory Layout After paging_init
+## Memory Layout After paging_init (i386)
 
 ```
 0x00000000  ┌──────────────────────────────┐
@@ -460,11 +497,14 @@ The error code bits are still useful for diagnosis:
             │  Page tables, heap frames   │  ← allocated from the PMM bitmap
             ├──────────────────────────────┤
             │  Free physical RAM           │  ← direct-mapped, managed by PMM
-            └──────────────────────────────┘  ← min(highest usable, 1 GiB)
+            └──────────────────────────────┘  ← min(highest usable, DIRECT_MAP_LIMIT)
 ```
 
 Everything the PMM hands out is reachable at `0xC0000000 + phys`. Nothing is reachable at
-its identity address after `paging_init()`.
+its identity address after `paging_init()`. Device registers are the exception to the "RAM"
+part: they are not in the direct map and must be mapped through the device MMIO window
+(`mmio_map()`). On riscv64 the same picture holds with `DIRECT_MAP_BASE` and the Sv39
+kernel mapping instead.
 
 ## What Comes Next
 

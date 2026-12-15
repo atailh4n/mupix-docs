@@ -1,6 +1,7 @@
 ---
 title: "System Calls"
-description: "How user-space programs request kernel services in MUPIX: the privilege boundary and ABI, user-pointer validation, the 1..20 syscall table, and the object-handle file descriptors behind open/read/write."
+description: "How user-space programs request kernel services in MUPIX on i386 and riscv64: the register ABI, the negative-errno convention, the 1..84 syscall table, small-integer file descriptors over object handles, and user-pointer validation."
+updatedAt: 2026-12-15
 ---
 
 import Table from '../../../components/DocTable.astro';
@@ -10,578 +11,397 @@ import Accordion from '../../../components/DocAccordion.astro';
 A system call is the controlled gate between user space and the kernel. User programs run
 with restricted CPU privileges; they cannot touch hardware, manage memory, or control other
 processes directly. The only legal way to request a privileged action is through a mechanism
-the kernel has explicitly set up. In MUPIX, that mechanism is software interrupt `0x80`.
+the kernel has explicitly set up. In MUPIX that mechanism is `int 0x80` on i386 and `ecall`
+on riscv64.
+
+This page is the tour; [`sdk/ABI.md`](https://github.com/atailh4n/mupix/blob/main/sdk/ABI.md)
+is the authoritative contract (its version lives in `sdk/VERSION`).
 
 ## The Privilege Boundary
 
-x86 CPUs enforce a privilege model called **protection rings**. Ring 0 is the kernel; it can
-execute any instruction and access any memory. Ring 3 is user space; it runs with a
-restricted permission set enforced by the CPU in hardware.
+On i386, CPUs enforce a privilege model called **protection rings**. Ring 0 is the kernel;
+it can execute any instruction and access any memory. Ring 3 is user space; it runs with a
+restricted permission set enforced by the CPU in hardware. On riscv64 the same split is
+U-mode (user) versus S-mode (supervisor).
 
 When a user process tries to access a hardware port, map memory, or manipulate another
 process directly, the CPU faults. The only way to cross the boundary legally is to trigger
-a software interrupt that lands in a handler the kernel registered at boot.
+a trap that lands in a handler the kernel registered at boot:
 
-![Ring diagram](/images/kernel_rings.png)
+- **i386:** software interrupt `int $0x80`, through IDT entry `0x80` (DPL 3).
+- **riscv64:** the `ecall` instruction from U-mode, handled by the trap entry in
+  `arch/riscv64/kernel/trap_entry.S`.
 
 <Feedback
   icon
   variant="info"
   title="Why int 0x80?"
-  description="MUPIX follows the same convention as early Linux on i386. The number 0x80 has no hardware significance; it is just a vector chosen to be outside the range of hardware IRQs (0x00–0x1F for CPU exceptions, 0x20–0x2F for PIC-remapped IRQs)."
+  description="MUPIX follows the same convention as early Linux on i386. The number 0x80 has no hardware significance; it is just a vector chosen to be outside the range of hardware IRQs (0x00–0x1F for CPU exceptions, 0x20–0x2F for PIC-remapped IRQs). riscv64 has no such choice: ecall is the architectural trap."
 />
-
-```
-User Process (Ring 3)
-       │
-       │  int $0x80
-       ▼
-  IDT entry 0x80  ──▶  isr_syscall  (arch/i386/boot/syscall_entry.asm)
-                              │
-                              │  call syscall_handler
-                              ▼
-                  arch/i386/kernel/syscall.c
-                              │
-                    ┌─────────┴──────────┐
-                    ▼                    ▼
-               sys_fork             sys_open
-               sys_exit             sys_readfd
-               ...                  ...
-```
 
 ## Calling Convention (ABI)
 
 ABI stands for **Application Binary Interface**: the contract between user space and the
-kernel defining which registers carry which values. MUPIX uses a simple register-based
-ABI:
+kernel defining which registers carry which values. The kernel side is one generic
+dispatcher; each architecture only translates its trap frame into these arguments.
+
+### i386 (ILP32)
 
 <Table
   data={{
     headers: [{ content: "Register" }, { content: "Role" }],
     rows: [
       ["eax", "Syscall number (input) / Return value (output)"],
-      ["ebx", "First argument"],
-      ["ecx", "Second argument"],
-      ["edx", "Third argument"],
+      ["ebx", "Argument 0"],
+      ["ecx", "Argument 1"],
+      ["edx", "Argument 2"],
+      ["esi", "Argument 3"],
+      ["edi", "Argument 4"],
+      ["ebp", "Argument 5"],
     ],
   }}
 />
 
-A user program puts the syscall number in `eax`, arguments in `ebx`/`ecx`/`edx`, then
-executes `int $0x80`. After the syscall returns, `eax` holds the result: 0 on success, a
-negative value on error, or a meaningful value like a PID or file descriptor.
+### riscv64 (LP64 kernel, LP64D userland)
 
-The wrapper in `libc/src/syscall.c` encapsulates this so user programs never write inline
-assembly themselves:
+<Table
+  data={{
+    headers: [{ content: "Register" }, { content: "Role" }],
+    rows: [
+      ["a7", "Syscall number (input)"],
+      ["a0", "Argument 0 / Return value (output)"],
+      ["a1", "Argument 1"],
+      ["a2", "Argument 2"],
+      ["a3", "Argument 3"],
+      ["a4", "Argument 4"],
+      ["a5", "Argument 5"],
+    ],
+  }}
+/>
 
-```c
-uint32_t syscall(uint32_t num, uint32_t a, uint32_t b, uint32_t c)
-{
-    int ret;
-    asm volatile(
-        "int $0x80"
-        : "=a"(ret)
-        : "a"(num), "b"(a), "c"(b), "d"(c)
-        : "memory");
-    return ret;
-}
-```
+All six argument registers are part of the ABI: `send` and `call` use all six, `clone`
+uses five, `clock_nanosleep` and `reply` four, everything else at most three. Arguments are
+positional unsigned machine words (32 bits on i386, 64 on riscv64); pointers, lengths,
+descriptors and flags are all passed this way.
 
-The `"memory"` clobber tells the compiler the instruction may read or write any memory,
-preventing it from caching values in registers across the boundary.
+The wrapper in `libc/src/syscall.c` (i386) and `libc/src/syscall_riscv.S` (riscv64)
+encapsulates the trap so user programs never write inline assembly themselves.
 
-## What Happens at the CPU Level
+## Return Values: Negative Errno
 
-When `int $0x80` fires, the CPU:
+A syscall returns exactly one signed machine word (`intptr_t`):
 
-1. Looks up IDT entry `0x80` (wired with DPL 3 in `idt_init()`).
-2. Sees it is a Ring 0 gate and switches the stack to the kernel stack in the TSS.
-3. Pushes `EFLAGS`, `CS`, and `EIP` onto the new stack so `iretd` can return later.
-4. Jumps to `isr_syscall` in `arch/i386/boot/syscall_entry.asm`.
+- **Failure is a negative errno** in the result register: `-ENOENT`, `-EACCES`,
+  `-EFAULT`, ...
+- **Success values are unchanged**: descriptors, byte counts, pids, ids, or `0`.
 
-`isr_syscall` saves the full CPU state so the kernel can inspect and modify all registers:
+The errno numbers are Linux's (and therefore musl's), defined in
+`kernel/include/kernel/errno.h`. Only the numbers are shared with Linux: MUPIX returns
+them **negated in the result register**, it does not set a kernel-global `errno`.
 
-```nasm
-isr_syscall:
-    push 0          ; Dummy error code (keeps frame uniform with exceptions)
-    push 0x80       ; Interrupt number
-    pushad          ; EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI
-    push ds
-    push es
-    push fs
-    push gs
+The in-tree libc applies the standard C translation in its wrappers
+(`libc/src/errno.c`): a raw result in `[-4095, -1]` sets `errno = -result` and returns
+`-1`; anything else is returned unchanged. Code that tests `< 0` keeps working, and new
+code can inspect `errno`. `errno` is currently a plain global (per process, not per
+thread); a thread-local errno needs TLS and is future work.
 
-    mov ax, 0x10    ; Kernel data segment
-    mov ds, ax
-    mov es, ax
-    mov fs, ax
-    mov gs, ax
-
-    push esp        ; Pass pointer to the saved frame as struct regs *
-    call syscall_handler
-    add esp, 4
-
-    pop gs
-    pop fs
-    pop es
-    pop ds
-    popad
-    add esp, 8      ; Clean up error code and int number
-    iretd
-```
-
-The key detail is `push esp` before calling `syscall_handler`. The saved register state on
-the stack is a `struct regs`. Passing its pointer lets the C handler both read the user's
-arguments and write the return value back into `eax`. When `iretd` fires, the modified
-`eax` is what the user process sees.
+An unknown syscall number prints one diagnostic line to the console and returns
+`-ENOSYS`. Number `0` is reserved as invalid.
 
 ## The Syscall Table
 
-`syscall_handler` in `arch/i386/kernel/syscall.c` validates the number in `eax` and
-dispatches through a table of function pointers. Any number outside the table, or entry 0,
-returns `-1` and logs the invalid call to the console:
-
-```c
-static syscall_ptr syscall_table[] = {
-    NULL,        // 0  - invalid
-    sys_print,   // 1  - print string
-    sys_clear,   // 2  - clear screen
-    sys_yield,   // 3  - yield CPU
-    sys_fork,    // 4  - fork process
-    sys_exit,    // 5  - exit process
-    sys_execve,  // 6  - exec new program
-    sys_getpid,  // 7  - get process ID
-    sys_sleep,   // 8  - sleep for ticks
-    sys_reboot,  // 9  - reboot system
-    sys_wait,    // 10 - wait for child process
-    sys_read,    // 11 - read one key from the console
-    sys_dmesg,   // 12 - read kernel log ring buffer
-    sys_open,    // 13 - open file
-    sys_readfd,  // 14 - read file descriptor
-    sys_writefd, // 15 - write file descriptor
-    sys_closefd, // 16 - close file descriptor
-    sys_ps,      // 17 - process listing
-    sys_meminfo, // 18 - memory information
-    sys_readdir, // 19 - read a directory entry
-    sys_stat,    // 20 - stat a path
-};
-```
-
-## File Descriptors Are Object Handles
-
-The file syscalls do not use small sequential integers. A descriptor returned by `open` is
-an **object handle** from the current process's handle table
-(`kernel/include/kernel/object.h`, `kernel/fs/fd.c`):
-
-- A handle packs a slot index in the low 16 bits and a slot **generation** in the high 16
-  bits.
-- A stale handle (one whose slot was closed and reused) fails to resolve because the
-  generation no longer matches.
-- Descriptors are therefore non-sequential and only meaningful to the process that owns
-  them. User space must treat them as opaque: test only `fd < 0`, and pass the value back
-  unchanged.
-- `fork` duplicates the handle table: the child gets independent slots that reference the
-  **same** open-file objects, so parent and child share the read offset, exactly like POSIX.
-  Closing one side does not close the other.
-- `fd 1` and `fd 2` are not handles: the write syscall treats them as console special cases.
-- Slot 0 is never allocated. The generation is 16 bits: once it reaches `0x8000`
-  (after 32767 reuses of a slot) the `int` cast turns negative, and after 65535 it wraps
-  back to 1. Widening the encoding is a later extension.
-
-## Syscall Reference
-
-<Accordion title="1; sys_print: Write string to console">
-
-Writes a NUL-terminated string to the console. The kernel copies the string from user space
-first; it never dereferences a user pointer directly.
+Numbers are defined in `kernel/include/kernel/syscall.h` and dispatched by the table in
+`kernel/syscall/syscall.c`. The table is **append-only**: a number is never reused or
+renumbered.
 
 <Table
   data={{
-    headers: [{ content: "Register" }, { content: "Value" }],
+    headers: [
+      { content: "Range" },
+      { content: "Calls" },
+      { content: "Status" },
+    ],
     rows: [
-      ["eax", "1"],
-      ["ebx", "Pointer to NUL-terminated string"],
-      ["ecx", "VGA color byte (accepted, currently ignored)"],
-      ["edx", "1 to append newline (accepted, currently ignored)"],
+      [
+        "1–22",
+        "print clear yield fork exit execve getpid sleep reboot wait read dmesg open readfd writefd closefd ps meminfo readdir stat unlink mkdir",
+        "FROZEN number/arguments",
+      ],
+      [
+        "23–27",
+        "getuid getgid setuid setgid shutdown",
+        "FROZEN number/arguments",
+      ],
+      [
+        "28–36",
+        "endpoint_create send recv call reply shm_create shm_map shm_unmap restrict",
+        "FROZEN number/arguments",
+      ],
+      [
+        "37–41",
+        "getrandom brk mmap munmap mprotect",
+        "FROZEN number/arguments",
+      ],
+      [
+        "42–49",
+        "lseek fstat dup dup2 dup3 pipe2 getdents64 fcntl",
+        "FROZEN number/arguments",
+      ],
+      [
+        "50–54",
+        "chdir getcwd fchdir openat uname",
+        "FROZEN number/arguments",
+      ],
+      [
+        "55–58",
+        "display_info display_map display_flush display_read_input",
+        "FROZEN number/arguments; the demo session is experimental",
+      ],
+      [
+        "59–64",
+        "clone gettid exit_group getcpu futex set_tid_address",
+        "append-only; EXPERIMENTAL details",
+      ],
+      [
+        "65–69",
+        "clock_gettime clock_getres gettimeofday nanosleep clock_nanosleep",
+        "append-only; EXPERIMENTAL details",
+      ],
+      [
+        "70–75",
+        "net_resolve net_ping net_connect net_send net_recv net_disconnect",
+        "EXPERIMENTAL, temporary until a socket API",
+      ],
+      [
+        "76–81",
+        "mmio_map io_in io_out dma_create dma_phys device_open",
+        "EXPERIMENTAL details",
+      ],
+      ["82", "reserved", "never assigned"],
+      [
+        "83–84",
+        "kill proc_list",
+        "EXPERIMENTAL, behind the process server",
+      ],
     ],
   }}
 />
 
-**Returns:** 0 on success, -1 if the string pointer fails the user-space bounds check.
+The full per-call argument and error documentation is in `sdk/ABI.md` section 3. The
+sections below cover the ideas that are easiest to get wrong.
 
-```c
-syscall(1, (uint32_t)"Hello, world!", WHITE_COLOR, 1);
-```
+<Accordion title="1; print: write a string to the console">
 
-</Accordion>
-
-<Accordion title="2; sys_clear: Clear the screen">
-
-Clears the entire VGA text buffer. Takes no arguments. **Returns:** always 0.
+Writes a NUL-terminated user string to the console (at most 1024 bytes including the
+terminator). The kernel copies it from user space first; it never dereferences the user
+pointer directly. Arguments 1 and 2 are ignored historical color/newline hints. Returns
+`0` or `-errno`.
 
 </Accordion>
 
-<Accordion title="3; sys_yield: Voluntarily give up the CPU">
+<Accordion title="4/5/6/10; fork, exit, execve, wait">
 
-Surrenders the CPU to the scheduler (`task_yield()` → `sched_schedule()`). The calling
-process resumes when the scheduler comes back around to it. **Returns:** always 0.
-
-</Accordion>
-
-<Accordion title="4; sys_fork: Create a child process">
-
-Creates a copy of the current process: a new task descriptor, a cloned private address
-space, a new kernel stack, a copied register frame with `eax = 0`, and a duplicated handle
-table.
-
-**Returns:** the child's PID to the parent; the child sees 0; -1 on failure.
-
-```c
-int fork(void) { return syscall(4, 0, 0, 0); }
-```
+`fork` duplicates the calling process: the child gets a copy of the address space and a
+duplicated descriptor table, the parent gets the child's pid and the child gets `0`.
+`exit` terminates the calling thread (the process ends with its last thread);
+`exit_group` (61) terminates every thread. `execve` replaces the image with an ELF loaded
+through the VFS (riscv64) or the MUPIXFS basename lookup (i386), builds the initial stack
+with `argc`/`argv`/`envp`/auxv, closes `FD_CLOEXEC` descriptors and never returns on
+success. `wait` reaps one exited child and writes its status.
 
 </Accordion>
 
-<Accordion title="5; sys_exit: Terminate current process">
+<Accordion title="13–20; open, read, write, close, readdir, stat">
 
-Marks the calling task `TASK_ZOMBIE`, records the status, and reschedules. The parent reaps
-the zombie later. Never returns.
+`open(path, flags)` resolves the path and installs a descriptor, returning the lowest free
+fd. `read(fd, buf, len)` / `write(fd, buf, len)` work on files, pipes, endpoints and the
+console alike: fds 1/2 are ordinary console descriptors, not special cases, so
+`dup2(file, 1)` redirects output. `close(fd)` is generic over every object type.
+`readdir(fd, name, cap)` iterates a directory the old way; `getdents64` (48) is the POSIX
+one. `stat(path, &st)` fills `struct mupix_stat`.
+
+</Accordion>
+
+<Accordion title="28–36; IPC and shared memory">
+
+`endpoint_create` makes an endpoint object. `send`/`recv` pass four machine words (and at
+most one transferred capability per `send`); `call`/`reply` are the request/response pair.
+`shm_create`/`shm_map`/`shm_unmap` map shared frames into a process, and `restrict`
+derives a handle with fewer rights.
+
+</Accordion>
+
+<Accordion title="38–41; the user heap">
+
+`brk(addr)` moves the program break inside `[heap_start, heap_limit]` and never fails
+(POSIX style: an out-of-range request returns the current break). `mmap` maps anonymous
+private memory (`MAP_PRIVATE | MAP_ANONYMOUS` only), `munmap` and `mprotect` operate on
+the resulting VMAs. Every frame is zeroed before it becomes user-visible.
+
+</Accordion>
+
+<Accordion title="59–64; threads, futexes and tid words">
+
+`clone(flags, stack, ptid, ctid, tls)` creates a thread (`CLONE_THREAD`, sharing the
+process address space and descriptor table) or a process (without it). `gettid` returns
+the thread id while `getpid` returns the thread-group id. `futex` is the kernel half of
+user-space locks, keyed by the **physical** address of the word so threads and shm
+mappings meet even with different virtual addresses. `set_tid_address` records the word
+cleared and woken at thread exit (the join protocol used by musl pthreads).
+
+</Accordion>
+
+<Accordion title="65–69; time">
+
+`clock_gettime`/`clock_getres` support `CLOCK_REALTIME` (0), `CLOCK_MONOTONIC` (1),
+`CLOCK_MONOTONIC_RAW` (4) and `CLOCK_BOOTTIME` (7; the last two alias monotonic).
+`gettimeofday` is realtime as a `timeval`. `nanosleep` and `clock_nanosleep` sleep by
+100 Hz ticks (rounded up), with `TIMER_ABSTIME` making the request absolute. The timespec
+and timeval structs are 16 bytes (two `int64_t`) on **both** architectures.
+
+</Accordion>
+
+<Accordion title="70–75; the temporary network interface">
+
+`net_resolve` (DNS over UDP), `net_ping` (ICMP echo), and the TCP client
+`net_connect`/`net_send`/`net_recv`/`net_disconnect`. There is one kernel-global TCP
+connection and no descriptor or port ownership. They are placeholders until a socket API
+exists and will be replaced, not extended. The ring-3 `netsrv` offers a socket-like
+protocol over IPC in the meantime.
+
+</Accordion>
+
+<Accordion title="76–81; device capabilities">
+
+`device_open(name, access)` resolves a name under `/devices` (for example `vda`) and
+returns a capability descriptor. `mmio_map` maps the device's register window into the
+user/device MMIO area, `io_in`/`io_out` access the x86 port ranges recorded for the device
+(riscv64 has no port space: `-ENODEV`), `dma_create` allocates a root-only DMA buffer and
+`dma_phys` returns its physical base. A device handle is authority: it can be sent over
+IPC like any capability.
+
+</Accordion>
+
+<Accordion title="83–84; process control">
+
+`kill(pid, sig)` accepts `0` (probe), `9` and `15`; the caller's uid must match the target
+or the caller must be root. `proc_list(buf, max)` returns one 32-byte row per thread
+(`pid`, `tid`, `uid`, `state`, `comm[16]`). Both are the primitives behind the ring-3
+process server.
+
+</Accordion>
+
+## File Descriptors Are Small Integers
+
+The file syscalls use plain small integers. A descriptor returned by `open` is an index
+`0 .. FD_MAX-1` (`FD_MAX` = 64) into the process's descriptor table
+(`process_t::fd_map[]`):
+
+- Allocation returns the **lowest free** number, so fds start at 0 and are reused after
+  close, the POSIX way.
+- The value is opaque: use it only as an argument to fd syscalls and compare it with
+  other fds or with `< 0`. Never encode meaning in it.
+- `FD_CLOEXEC` and `O_NONBLOCK` are per-descriptor bits kept in two 64-bit bitmaps
+  indexed by fd number; `fcntl` manipulates them.
+- `fork` copies the table (independent entries referencing the same open files), so
+  parent and child share the read offset exactly like POSIX. `exec` keeps the table but
+  closes `FD_CLOEXEC` entries.
+
+Behind each table entry sits an object handle with a slot index and a 16-bit generation
+(`kernel/object/object.c`). That encoding is **kernel-internal**: it protects against a
+stale handle resolving to a reused slot, but user space never sees it. The old
+documentation (and old MUPIX releases) exposed it as the fd value; that is no longer the
+ABI.
+
+The 64-entry table is an implementation limit, not a contract: it may grow. A program
+must handle `-EMFILE` rather than assume a number.
+
+## Server Discovery by Inherited Descriptor
+
+There is no name service for the ring-3 servers yet. The shell starts `consrv`,
+`blksrv`, `fssrv`, `netsrv` and `procsrv` and installs the client end of each endpoint at
+a fixed descriptor:
 
 <Table
   data={{
-    headers: [{ content: "Register" }, { content: "Value" }],
-    rows: [["eax", "5"], ["ebx", "Exit status code"]],
-  }}
-/>
-
-```c
-void exit(int status) { syscall(5, status, 0, 0); while (1) ; }
-```
-
-</Accordion>
-
-<Accordion title="6; sys_execve: Replace process image">
-
-Replaces the current process image with an ELF binary loaded from MUPIXFS. The path is
-copied from user space; `task_execve()` builds a fresh address space, loads the ELF, frees
-the old one, and enters ring 3. The PID and handle table are preserved.
-
-<Table
-  data={{
-    headers: [{ content: "Register" }, { content: "Value" }],
+    headers: [{ content: "fd" }, { content: "Server" }, { content: "Constant" }],
     rows: [
-      ["eax", "6"],
-      ["ebx", "Pointer to path string"],
-      ["ecx", "argv array pointer (accepted, not dereferenced yet)"],
-      ["edx", "envp array pointer (accepted, not dereferenced yet)"],
+      ["0/1/2", "console (consrv)", "the standard descriptors, replaced with endpoints"],
+      ["7", "block (blksrv)", "BLOCK_IPC_SERVER_FD"],
+      ["8", "filesystem (fssrv)", "FS_IPC_SERVER_FD"],
+      ["9", "network (netsrv)", "NET_IPC_SERVER_FD"],
+      ["10", "process (procsrv)", "PROC_IPC_SERVER_FD"],
     ],
   }}
 />
 
-**Returns:** does not return on success; -1 on failure (file not found, bad ELF).
-
-```c
-int execve(const char *path, char *const argv[], char *const envp[]) {
-    return syscall(6, (uint32_t)path, (uint32_t)argv, (uint32_t)envp);
-}
-```
-
-</Accordion>
-
-<Accordion title="7; sys_getpid: Get current process ID">
-
-Returns the PID of the currently running task. The boot task is PID 1.
-
-**Returns:** the current task's PID as `uint32_t`.
-
-```c
-int getpid(void) { return syscall(7, 0, 0, 0); }
-```
-
-</Accordion>
-
-<Accordion title="8; sys_sleep: Sleep for N ticks">
-
-Blocks the calling task for approximately N scheduler ticks: `sched_sleep()` sets
-`wake_tick`, marks the task `TASK_BLOCKED` and reschedules. The timer wakes it.
-
-<Table
-  data={{
-    headers: [{ content: "Register" }, { content: "Value" }],
-    rows: [["eax", "8"], ["ebx", "Number of ticks to sleep"]],
-  }}
-/>
-
-**Returns:** always 0 (the return is written when the task is scheduled again).
-
-</Accordion>
-
-<Accordion title="9; sys_reboot: Reboot the machine">
-
-Reboots via the x86 keyboard controller reset line (port `0x64`, command `0xFE`) and halts
-in a loop. Never returns.
-
-</Accordion>
-
-<Accordion title="10; sys_wait: Wait for a child process to exit">
-
-Waits for a child to exit, optionally writing its status. The status pointer is validated
-with `paging_user_range_ok()` **before** reaping, so a bad pointer cannot lose the child. If
-children exist but none has exited, the task yields and tries again.
-
-<Table
-  data={{
-    headers: [{ content: "Register" }, { content: "Value" }],
-    rows: [["eax", "10"], ["ebx", "Pointer to int for exit status, or NULL"]],
-  }}
-/>
-
-**Returns:** the exited child's PID, or -1 if there is no child.
-
-```c
-int wait(int *status) { return syscall(10, (uint32_t)status, 0, 0); }
-```
-
-</Accordion>
-
-<Accordion title="11; sys_read: Read one character from the console">
-
-Reads one character from the console input. If no key is available the process yields and
-retries until one arrives, so it blocks without busy-spinning. This is console input, not a
-file descriptor read.
-
-<Table
-  data={{
-    headers: [{ content: "Register" }, { content: "Value" }],
-    rows: [
-      ["eax", "11"],
-      ["ebx", "Pointer to output buffer"],
-      ["ecx", "Buffer size (only 1 byte is ever written)"],
-    ],
-  }}
-/>
-
-**Returns:** 1 on success, -1 for a NULL buffer, a size below 1, or an invalid destination.
-
-`gets()` in `libc/src/unistd.c` builds line input with echo, backspace handling and
-printable-character filtering on top of it.
-
-</Accordion>
-
-<Accordion title="12; sys_dmesg: Read the kernel log">
-
-Copies the kernel log ring buffer (`kernel/utility/kmsg.c`) into a user buffer.
-
-<Table
-  data={{
-    headers: [{ content: "Register" }, { content: "Value" }],
-    rows: [
-      ["eax", "12"],
-      ["ebx", "User buffer"],
-      ["ecx", "Capacity in bytes"],
-    ],
-  }}
-/>
-
-**Returns:** bytes copied (excluding the terminator), or -1 when `ENABLE_KMSG=0`, the
-buffer is NULL, capacity is ≤ 1, or the range is invalid.
-
-</Accordion>
-
-<Accordion title="13; sys_open: Open a file or directory">
-
-Resolves a path through the VFS and installs a descriptor.
-
-<Table
-  data={{
-    headers: [{ content: "Register" }, { content: "Value" }],
-    rows: [
-      ["eax", "13"],
-      ["ebx", "Pointer to path string"],
-      ["ecx", "VFS_O_* flags (0 means read-only)"],
-    ],
-  }}
-/>
-
-**Returns:** a positive descriptor (an opaque object handle) or -1.
-
-```c
-int open(const char *path) { return syscall(13, (uint32_t)path, 0, 0); }
-```
-
-</Accordion>
-
-<Accordion title="14; sys_readfd: Read from a descriptor">
-
-<Table
-  data={{
-    headers: [{ content: "Register" }, { content: "Value" }],
-    rows: [
-      ["eax", "14"],
-      ["ebx", "Descriptor"],
-      ["ecx", "User buffer"],
-      ["edx", "Byte count"],
-    ],
-  }}
-/>
-
-**Returns:** bytes read (0 at EOF), or -1. The whole destination range is validated once
-with `paging_user_range_ok(..., write=true)` before `fd_read()` fills it.
-
-</Accordion>
-
-<Accordion title="15; sys_writefd: Write to a descriptor">
-
-<Table
-  data={{
-    headers: [{ content: "Register" }, { content: "Value" }],
-    rows: [
-      ["eax", "15"],
-      ["ebx", "Descriptor"],
-      ["ecx", "User buffer"],
-      ["edx", "Byte count"],
-    ],
-  }}
-/>
-
-`fd 1` and `fd 2` write raw bytes to the console in bounded chunks. Any other positive fd
-goes through `fd_write()` to the VFS file. **Returns:** bytes written or -1.
-
-</Accordion>
-
-<Accordion title="16; sys_closefd: Close a descriptor">
-
-Closes the handle, drops its reference, and bumps the slot generation. **Returns:** 0 or -1
-for an invalid/stale handle.
-
-</Accordion>
-
-<Accordion title="17; sys_ps: List processes">
-
-Dumps the scheduler's task ring (PID and state) to the console via `sched_dump()`.
-**Returns:** always 0.
-
-</Accordion>
-
-<Accordion title="18; sys_meminfo: Print memory statistics">
-
-Prints the physical memory limit, total/used/free frames and the unmanaged tail above
-1 GiB, from `pmm_get_stats()`. **Returns:** always 0.
-
-</Accordion>
-
-<Accordion title="19; sys_readdir: Read one directory entry">
-
-<Table
-  data={{
-    headers: [{ content: "Register" }, { content: "Value" }],
-    rows: [
-      ["eax", "19"],
-      ["ebx", "Directory descriptor"],
-      ["ecx", "Name buffer"],
-      ["edx", "Buffer capacity"],
-    ],
-  }}
-/>
-
-Advances the file position by one. **Returns:** 0 on success, -1 at the end of the
-directory or on error.
-
-</Accordion>
-
-<Accordion title="20; sys_stat: Stat a path">
-
-<Table
-  data={{
-    headers: [{ content: "Register" }, { content: "Value" }],
-    rows: [
-      ["eax", "20"],
-      ["ebx", "Pointer to path string"],
-      ["ecx", "Pointer to struct mupix_stat"],
-    ],
-  }}
-/>
-
-**Returns:** 0 on success, -1 on error.
-
-The result layout is shared ABI, mirrored in `kernel/include/kernel/fd.h` and
-`libc/include/unistd.h`:
-
-```c
-struct mupix_stat {
-    uint32_t ino;    // filesystem inode number
-    uint32_t type;   // MUPIX_S_IFREG (0) or MUPIX_S_IFDIR (1)
-    uint32_t size;   // file size in bytes (0 for directories)
-    uint32_t mode;   // permission bits (not enforced yet)
-    uint32_t nlink;  // link count
-};
-```
-
-</Accordion>
+Every program the shell runs inherits these descriptors because they are not
+`FD_CLOEXEC`. The shell's private console spares are different: they are duplicates of the
+real console marked `FD_CLOEXEC`, so they never leak into clients. This whole convention
+is **EXPERIMENTAL**. The intended replacement is the mechanism the device objects
+already use: publish the endpoint in the object namespace (for example `/servers/block`)
+and open it by name with a permission check. Until then a program must treat a missing
+descriptor as "server not available", and fall back to the kernel path where one exists.
 
 ## User Space Safety
 
 The kernel never trusts a pointer passed in from user space. Every user-provided string or
-buffer is validated by `paging_user_range_ok()` in `arch/i386/kernel/paging.c`, the single
-authoritative check:
+buffer is validated against the active address space before anything is accessed. On i386
+`paging_user_range_ok()` walks the page directory in CR3; on riscv64 the equivalent walks
+the Sv39 tables and brackets user accesses with `sstatus.SUM` where the architecture
+requires it. `copy_from_user()` / `copy_to_user()` are the wrappers.
 
 ```c
 int copy_from_user(void *dest, const void *src, size_t n)
 {
     if (n == 0)
         return 0;
-    if (!paging_user_range_ok((uint32_t)(uintptr_t)src, n, false))
-        return -1;
-    memcpy(dest, src, n);
-    return 0;
-}
-
-int copy_to_user(void *dest, const void *src, size_t n)
-{
-    if (n == 0)
-        return 0;
-    if (!paging_user_range_ok((uint32_t)(uintptr_t)dest, n, true))
-        return -1;
+    if (!paging_user_range_ok((uintptr_t)src, n, false))
+        return -EFAULT;
     memcpy(dest, src, n);
     return 0;
 }
 ```
 
-The check walks the page directory currently loaded in CR3 and requires every page in the
-range to be present, user-accessible (both PDE and PTE) and, for a write, writable at both
-levels. It also rejects any range that reaches `KERNEL_VIRT_BASE` using the subtraction
-form, so an overflowing `addr + len` can never pass. Unlike the old fixed `USER_SPACE_LIMIT`
-check, this works with per-process page tables: an unmapped or supervisor-only page is
-rejected even if its numeric address looks like user space.
+The check requires every page in the range to be present, user-accessible and, for a
+write, writable at every level. It also checks the end of the range with the subtraction
+form, so an overflowing `addr + len` can never pass into the kernel half. Unlike a fixed
+`USER_SPACE_LIMIT` check, this works with per-process page tables: an unmapped or
+supervisor-only page is rejected even if its numeric address looks like user space.
 
-`strncpy_from_user()` validates page by page while copying a string, so a valid string that
-ends at the edge of a mapping is not rejected.
+`strncpy_from_user()` validates page by page while copying a string, so a valid string
+that ends at the edge of a mapping is not rejected.
 
 ## Adding a New Syscall
 
 <Accordion title="Step-by-step guide">
 
-**1.** Write a handler in `arch/i386/kernel/syscall.c`:
+**1.** Append a number and the handler declaration in
+`kernel/include/kernel/syscall.h` (never reuse a number; 82 is reserved).
+
+**2.** Write the handler in `kernel/syscall/syscall.c` (the generic dispatcher) and add
+it to the table at the matching index:
 
 ```c
-static void sys_foo(struct regs *r)
+static intptr_t sys_foo(uintptr_t a0, uintptr_t a1, uintptr_t a2,
+                        uintptr_t a3, uintptr_t a4, uintptr_t a5)
 {
-    // Read arguments from r->ebx, r->ecx, r->edx
-    // Write the return value into r->eax
-    r->eax = 0;
+    return 0;
 }
 ```
 
-**2.** Append it to `syscall_table[]` at the next available index (21).
+**3.** Validate every user pointer with `paging_user_range_ok()` (or the copy helpers)
+before touching it, and return `-errno` on failure.
 
-**3.** Add a libc wrapper in `libc/src/unistd.c` and declare it in
-`libc/include/unistd.h`:
+**4.** Add a libc wrapper in `libc/src/unistd.c` (or the matching source) and declare it
+in `libc/include/unistd.h`:
 
 ```c
-int foo(void) { return syscall(21, 0, 0, 0); }
+int foo(void) { return (int)syscall(SYS_FOO, 0, 0, 0); }
 ```
 
-**4.** Rebuild both kernel and user space (`libc/src` is compiled into both).
+**5.** Document it in `sdk/ABI.md` and rebuild both kernel and user space
+(`libc/src` is compiled into both).
 
 <Feedback
   icon
@@ -592,18 +412,34 @@ int foo(void) { return syscall(21, 0, 0, 0); }
 
 </Accordion>
 
+## Frozen, Experimental, and Limits
+
+Following `sdk/ABI.md` section 12:
+
+- **Frozen:** syscall numbers 1..58 and their argument order, the register conventions,
+  the negative-errno convention, the small-integer fd numbering, `struct mupix_stat`, the
+  `O_*` values.
+- **Experimental:** syscalls 59..75's details (clone flags, futex internals, tick
+  granularity, the network interface), the device calls 76..81, the process calls 83/84,
+  the server protocols and the fixed descriptors 7–10, and the display demo session.
+- **Limits, not contractual:** the 64-entry fd table, the 64-entry handle table, the
+  255-byte syscall path / 1024-byte VFS path, the 1 MiB shared-memory cap, four IPC
+  words and one capability per message. They may grow; handle the error instead.
+
 ## What Is Not Implemented Yet
 
 <Table
   data={{
     headers: [{ content: "Feature" }, { content: "Status" }],
     rows: [
-      ["Filesystem write support", "No create/unlink/mkdir/write; MUPIXFS and FAT32 are read-only"],
-      ["Permission enforcement", "mode is stored on inodes but tasks carry no uid/gid"],
-      ["argv / envp delivery", "execve accepts the pointers but the kernel never reads them"],
-      ["Signals", "Not present"],
-      ["dup / dup2 / mmap / pipe", "Not present"],
-      ["Handle widening", "16-bit slot generation; wraps after 65535 reuses"],
+      ["Signals", "Not present; kill only terminates, and a faulting task is simply killed"],
+      ["Socket API", "Not present; net_* 70..75 are temporary, and netsrv offers its own IPC protocol"],
+      ["Robust futexes / PI locks", "Not implemented; a process that dies holding a futex leaves it locked"],
+      ["Thread-local errno", "errno is a global; TLS exists only in userland (musl)"],
+      ["Dynamic linking", "Every program is statically linked"],
+      ["fchdir", "Returns -ENOTSUP: an fd cannot be turned back into a path"],
+      ["Copy-on-write fork", "fork copies every user page eagerly"],
+      ["64-bit fd table growth", "FD_MAX is fixed at build time"],
     ],
   }}
 />

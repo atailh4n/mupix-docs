@@ -1,6 +1,7 @@
 ---
 title: "Kernel Memory Management"
-description: "How MUPIX tracks 4 KiB physical frames with an honest bitmap across the 1 GiB direct-map window, and how the kmalloc heap is carved from a contiguous PMM span."
+description: "How MUPIX tracks 4 KiB physical frames with an honest bitmap across the direct-map window (896 MiB on i386, a 1 GiB bitmap span on riscv64), and how the kmalloc heap is carved from a contiguous PMM span."
+updatedAt: 2026-12-15
 ---
 
 import Table from '../../../components/DocTable.astro';
@@ -31,7 +32,7 @@ The PMM's job is to turn that list into a bitmap where a bit is set for every fr
 must not be handed out, and clear only for frames that are genuinely usable and reachable.
 
 ```
-Physical RAM (i386)
+Physical RAM (i386 layout shown; the limits differ per arch)
 ┌────────────────────────────────┐ 0x00000000
 │  conventional RAM              │  ← usable, except the first 4 KiB guard
 │  EBDA / BIOS / VGA / ROM holes  │  ← reserved from non-usable mmap entries + gaps
@@ -42,10 +43,15 @@ Physical RAM (i386)
 ├────────────────────────────────┤
 │  Free physical RAM             │  ← bitmap bit clear
 │  ...                           │
-└────────────────────────────────┘ 0x40000000 (1 GiB)  ← DIRECT_MAP_LIMIT
+└────────────────────────────────┘ 0x38000000 (896 MiB)  ← DIRECT_MAP_LIMIT (i386)
 │  Usable RAM above the window   │  ← NOT managed; reported as unmanaged_bytes
 └────────────────────────────────┘ top of installed RAM
 ```
+
+On i386 the kernel half is split: 896 MiB of direct map plus a 128 MiB device MMIO
+window (`0xF8000000..0xFFFFFFFF`). On riscv64 the Sv39 direct map is far larger (256 GiB)
+but the static PMM bitmap can describe a 1 GiB managed span, so the same "clamp and
+report the rest" logic applies.
 
 ## The PMM: Physical Memory Manager
 
@@ -57,7 +63,7 @@ The core is a bitmap:
 #define PMM_POOL_SIZE      64
 #define PMM_MAX_REGIONS    32
 #define PMM_MAX_RESERVED   64
-/* Covers the whole 1 GiB direct-map window (1 bit per 4 KiB frame). */
+/* Sized for a 1 GiB managed span (1 bit per 4 KiB frame). */
 #define PMM_BOOTSTRAP_SIZE (1024 * 32)
 
 static uint8_t bootstrap_bitmap[PMM_BOOTSTRAP_SIZE];  // 32 KiB in .bss
@@ -70,8 +76,10 @@ static phys_addr_t unmanaged_bytes;
 
 A set bit means **used/reserved**; a clear bit means **free/allocatable**. Because the
 bitmap is a static array in `.bss` inside the kernel image (which is itself reserved), it
-never needs a frame of its own. 32 KiB is exactly enough for `2^30 / 4096 / 8` bits, so the
-whole direct-map window is covered and the bitmap never has to be relocated.
+never needs a frame of its own. 32 KiB is exactly enough for `2^30 / 4096 / 8` bits, i.e.
+a 1 GiB managed span, so the bitmap never has to be relocated. The span actually managed
+is clamped to the architecture's direct-map limit and to what the bitmap can describe;
+whatever lies above is counted in `unmanaged_bytes` instead of being handed out.
 
 ### pmm_init: Building an Honest Bitmap
 
@@ -90,11 +98,20 @@ if (max_phys_addr > DIRECT_MAP_LIMIT) {
     unmanaged_bytes = max_phys_addr - DIRECT_MAP_LIMIT;
     max_phys_addr = DIRECT_MAP_LIMIT;
 }
+
+/* Second clamp: the static bitmap describes at most 1 GiB above managed_base. */
+if (max_phys_addr > managed_base + PMM_BOOTSTRAP_SIZE * 8 * PMM_FRAME_SIZE) {
+    unmanaged_bytes += max_phys_addr - (managed_base + /* bitmap capacity */);
+    max_phys_addr = managed_base + /* bitmap capacity */;
+}
 ```
 
-The kernel can only dereference physical memory through the direct map, which covers the
-first GiB. Anything above it is deliberately **not managed**: handing out such a frame
-would fault on first use. The amount is printed at boot and shown by `meminfo`.
+The kernel can only dereference physical memory through the direct map. On i386 that is
+896 MiB (the top 128 MiB of the kernel half belongs to the device MMIO window); on
+riscv64 the Sv39 direct map is much larger, but the static bitmap caps the managed span at
+1 GiB. Anything above the resulting limit is deliberately **not managed**: handing out
+such a frame would fault on first use (i386) or exceed the bitmap (both). The amount is
+printed at boot and shown by `meminfo`.
 
 **2. Size the bitmap.**
 
@@ -190,8 +207,8 @@ size_t pmm_free_frames(void);
 phys_addr_t pmm_max_phys(void);
 ```
 
-`sys_meminfo` prints exactly these numbers, including the unmanaged tail above 1 GiB when
-one exists.
+`sys_meminfo` prints exactly these numbers, including the unmanaged tail above the
+managed span when one exists.
 
 ## The Heap: kmalloc
 
@@ -350,8 +367,10 @@ arch_init()
   │    ├─ clamp managed top to DIRECT_MAP_LIMIT
   │    ├─ reserve kernel, guard, non-usable entries, gaps, bootloader ranges
   │    └─ pre-allocate the 64-frame pool
-  ├─ paging_init(&memmap)                   [arch/i386/kernel/paging.c]
+  ├─ paging_init(&memmap, mb_info)          [arch/i386/kernel/paging.c]
   │    └─ builds the direct map, allocating page tables via pmm_alloc()
+  ├─ mmio_init()                           [arch/i386/kernel/mmio.c]
+  │    └─ reserves the 128 MiB device window's page tables
   ├─ vm_init()
   └─ kmalloc_init(4 MiB)                    [kmalloc.c]
        └─ pmm_alloc_contiguous() → one free block at phys_to_virt(heap)
@@ -384,8 +403,8 @@ Later, anywhere in kernel:
         "Not present — heap corruption is silent",
       ],
       [
-        "Managing RAM above 1 GiB",
-        "Not supported on i386 — outside the direct-map window; reported as unmanaged_bytes",
+        "Managing RAM above the direct map / bitmap span",
+        "Not supported — i386 stops at DIRECT_MAP_LIMIT (896 MiB, device window above it), riscv64 at the 1 GiB bitmap capacity; the rest is reported as unmanaged_bytes",
       ],
     ],
   }}
@@ -402,7 +421,7 @@ processes. The next two documents cover exactly that:
     rows: [
       [
         "multitasking",
-        "How task descriptors are allocated, how context switching works, and how fork/exec/reap use the allocator and paging",
+        "How thread and process descriptors are allocated, how context switching works, and how fork/exec/reap use the allocator and paging",
       ],
       [
         "syscalls",

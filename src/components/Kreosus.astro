@@ -1,0 +1,28 @@
+---
+/*
+ * Kreosus support card.
+ *
+ * MDX would parse a bare <script> as JSX and Astro would try to bundle it;
+ * is:inline keeps the embed exactly as Kreosus ships it (an external
+ * script that replaces itself with the card).  Used from index.mdx.
+ */
+---
+
+<div class="kreosus-embed">
+  <script
+    is:inline
+    src="https://kreosus.com/embed.js"
+    data-creator="atailh4n"
+    data-type="card"
+    data-theme="auto"
+    async
+  ></script>
+</div>
+
+<style>
+  .kreosus-embed {
+    display: flex;
+    justify-content: center;
+    margin: 2rem 0;
+  }
+</style>

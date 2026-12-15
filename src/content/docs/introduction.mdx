@@ -1,16 +1,19 @@
 ---
 title: "Introduction"
 description: "What MUPIX is, what you will learn from it, and how the project is organized today."
+updatedAt: 2026-12-15
 ---
 
 import Table from '../../components/DocTable.astro';
 import Feedback from '../../components/DocFeedback.astro';
 import Accordion from '../../components/DocAccordion.astro';
 
-MUPIX is an educational operating system for the x86 (i386) architecture. It is not meant
-to replace Linux or be used on real hardware day-to-day — it exists so you can read every
-line of it, understand what each piece does, and see how a real operating system is built
-from scratch.
+MUPIX is an educational operating system written from scratch in C and assembly. It
+targets two architectures: **i386**, the reference platform with the complete
+userland, and **riscv64** (OpenSBI, Sv39, virtio, SMP), which also runs musl. It is not
+meant to replace Linux or be used on real hardware day-to-day — it exists so you can
+read every line of it, understand what each piece does, and see how a real operating
+system is built from scratch.
 
 If you have ever wondered what actually happens between the moment you press the power
 button and the moment a shell prompt appears, MUPIX is a codebase small enough to answer
@@ -28,15 +31,15 @@ about how computers work at a low level.
     rows: [
       [
         "Boot process",
-        "How GRUB/QEMU hand control to the kernel, and how a bootstrap identity map is replaced by a higher-half kernel",
+        "How GRUB/QEMU or OpenSBI hand control to the kernel, and how a bootstrap identity map is replaced by a higher-half kernel on i386 and Sv39 on riscv64",
       ],
       [
         "Segmentation & paging",
-        "How x86 two-level paging works, how the kernel direct-maps physical RAM, and how each process gets a private user half",
+        "How i386 two-level paging and riscv64 Sv39 work, how the kernel direct-maps physical RAM, and how each process gets a private user half",
       ],
       [
         "Physical memory management",
-        "How a bitmap tracks 4 KiB frames honestly across a 1 GiB managed window, including bootloader reservations",
+        "How a bitmap tracks 4 KiB frames honestly across the direct-map window, including bootloader reservations and RAM above the managed span",
       ],
       [
         "Heap allocation",
@@ -44,28 +47,35 @@ about how computers work at a low level.
       ],
       [
         "Interrupts & exceptions",
-        "How the IDT is set up, how hardware signals are handled, and how a ring-3 page fault kills only the faulting task",
+        "How the IDT and the riscv trap vector are set up, how APIC/SBI timers drive the system, and how a ring-3 fault kills only the faulting task",
       ],
       [
         "System calls",
-        "How user programs ask the kernel to do things via int 0x80, and how user pointers are validated",
+        "How user programs ask the kernel to do things via int 0x80 or ecall, and how user pointers are validated",
       ],
       [
-        "Processes & scheduling",
-        "How the kernel creates tasks, switches between them, preempts them, forks, execs and reaps them",
+        "Processes, threads & scheduling",
+        "How a process owns an address space while its threads share it, how clone/futex enable pthreads, and how the SMP round-robin scheduler preempts and migrates tasks",
       ],
       [
         "Objects & handles",
-        "How an NT-style object manager gives out generation-checked handles, and how file descriptors are built on it",
+        "How an NT-style object manager gives out generation-checked handles, and how the user-visible file descriptor is a plain small integer over it",
       ],
       [
         "Filesystems",
-        "How a Unix-style VFS mounts MUPIXFS and FAT32, and how the block layer talks to an ATA disk",
+        "How a Unix-style VFS mounts MUPIXFS and a writable FAT32, and how the block layer talks to ATA or virtio-blk",
       ],
-      ["ELF loading", "How the kernel parses and executes compiled programs into a fresh address space"],
+      [
+        "ELF loading",
+        "How the ELF32 and ELF64 loaders parse and execute compiled programs into a fresh address space",
+      ],
+      [
+        "Ring-3 services",
+        "How console, block, filesystem, network, process and display servers run as normal user processes over capability IPC",
+      ],
       [
         "User space",
-        "How a minimal C runtime, init and an interactive shell work on top of the kernel",
+        "How the in-tree C runtime, init, a real shell with pipes and redirection, and the musl port work on top of the kernel",
       ],
     ],
   }}
@@ -78,59 +88,72 @@ possible to read the code top-down or bottom-up.
 
 ```
 mupix/
-├── arch/i386/          # Everything specific to the x86 CPU
-│   ├── boot/           # Boot assembly: entry point, interrupt vectors, syscall entry, context switch
-│   ├── kernel/         # GDT/IDT, paging, task management, syscall dispatch
-│   ├── drivers/        # VGA text output, keyboard input, ATA PIO disk
-│   ├── multiboot/      # Multiboot memory-map parsing
-│   └── include/arch/   # Architecture headers (memlayout, paging, gdt, idt, ...)
+├── arch/               # Everything specific to one CPU
+│   ├── i386/           #   the reference platform
+│   └── riscv64/        #   OpenSBI, Sv39, virtio, SMP
 │
 ├── kernel/             # Architecture-independent kernel core
-│   ├── mm/             # Physical memory manager, heap allocator, virtual memory, scheduler
-│   ├── object/         # NT-style object manager (names, handles, access)
-│   ├── block/          # Generic block-device layer
-│   ├── fs/             # MUPIXFS, FAT32, VFS switch, file-descriptor layer
-│   ├── process/        # ELF loader
-│   ├── console/        # Backend-agnostic console output
-│   └── utility/        # Kernel log ring buffer (kmsg)
+│   ├── mm/             #   PMM, heap, VMAs, user VM, scheduler
+│   ├── process/        #   process/thread split, clone
+│   ├── exec/           #   auxiliary vector construction
+│   ├── object/         #   NT-style object manager (names, handles, access)
+│   ├── ipc/            #   endpoints, pipes, futexes
+│   ├── device/         #   device objects, MMIO, port I/O, DMA
+│   ├── display/        #   display objects
+│   ├── block/          #   block layer, partition scanner, block client
+│   ├── fs/             #   MUPIXFS, FAT32, VFS, descriptor layer
+│   ├── net/            #   Ethernet, ARP, IPv4, ICMP, UDP, TCP, DNS
+│   ├── dag/            #   dependency-aware task-graph runner (boot demo)
+│   ├── console/        #   backend-agnostic console output
+│   ├── pci/, virtio/   #   shared PCI and virtio cores
+│   └── syscall/        #   one generic dispatcher and the errno mapping
 │
-├── libc/               # Minimal C standard library (used by both kernel and user space)
+├── libc/               # Freestanding C library (used by kernel and user space)
 │
-├── user/
-│   ├── init/           # First user-space process
-│   ├── shell/          # Interactive shell
-│   ├── dmesg/ ps/ mem/  # Small programs around kernel syscalls
-│   └── user.ld         # User-space linker script
+├── user/               # User-space programs and servers
+│   ├── init/           #   first user-space process
+│   ├── shell/          #   parser, executor and line editor
+│   ├── consrv/ blksrv/ fssrv/ netsrv/ procsrv/ dispsrv/
+│   ├── ls/ cat/ id/ ed/ install/ ping/ httpget/ kill/ ...
+│   └── user.ld, user64.ld
 │
-├── tools/
-│   └── mkmupixfs.c     # Host tool that builds the filesystem image
-│
+├── musl/               # The musl port overlay (musl is fetched at build time)
+├── sdk/                # ABI contract, version and examples
+├── tests/              # Host-side test suites
+├── tools/              # Host tools (mkmupixfs, ...)
 └── docs/               # This documentation (a separate content tree)
 ```
 
-The separation between `arch/` and `kernel/` is intentional. If MUPIX were ever ported to
-ARM or RISC-V, the `kernel/` directory would stay almost entirely unchanged — only the
-`arch/` layer would need a new implementation.
+The separation between `arch/` and `kernel/` is deliberate: generic code in `kernel/`
+must not depend on one architecture. Each arch provides the same-named headers
+(`memlayout`, `percpu`, `paging`, `task`, console backend, ...), so the same scheduler,
+VFS and syscall dispatcher run on both.
 
 ## What Gets Built
 
-Running `make ARCH=i386` produces two artifacts under `build/i386/` (with convenience
-symlinks `kernel.bin` and `mupixfs.img` at the project root):
+Running `make ARCH=i386` produces two artifacts under `build/i386/` (the tree is
+source-only; there are no convenience symlinks at the root):
 
 - **`kernel.bin`** — the kernel binary, linked at `0xC0100000` but loaded at `0x100000`.
-- **`mupixfs.img`** — a filesystem image containing `init`, `shell`, `dmesg`, `ps` and
-  `mem`, mounted by the kernel as its initial ramdisk at `/`.
+- **`mupixfs.img`** — a filesystem image containing `init`, `shell`, the servers and the
+  user programs, mounted by the kernel as its initial ramdisk at `/`.
 
-QEMU boots both together. The kernel initializes hardware, mounts the image, optionally
-mounts a FAT32 disk at `/disk`, loads `init` as the first user-space process, which then
-`exec`s `shell`.
+`make ARCH=riscv64` produces `build/riscv64/kernel.bin` with the userland initrd embedded
+in the kernel image as a data array.
+
+QEMU boots the kernel (with the initrd on i386). The kernel initializes hardware, mounts
+the image, optionally mounts a FAT32 disk at `/disk`, loads `init` as the first user-space
+process, which then `exec`s `shell`.
 
 ## Design choices in one paragraph
 
-The kernel runs in the higher half: it is linked at `0xC0100000`, loaded at `0x100000`, and
-all usable physical RAM is direct-mapped at `0xC0000000`, so physical addresses are reached
-through `phys_to_virt()`. Each user process has its own page directory whose upper half
-(PDE 768–1023) is shared with the kernel and whose lower half is private. File descriptors
-are NT-style object handles: 32-bit values that pack a slot index and a generation, backed
-by a per-process handle table. On top of that sits a Unix-style VFS with a mount table,
-inodes and files, serving MUPIXFS at `/` and a read-only FAT32 driver at `/disk`.
+Both ports run in the higher half: i386 is linked at `0xC0100000`, loaded at `0x100000`,
+and direct-maps physical RAM at `0xC0000000` (896 MiB, with the top 128 MiB of the kernel
+half reserved for device MMIO); riscv64 runs at `0xFFFFFFFF80000000` with an Sv39 direct map
+at `0xFFFFFFC000000000`. Physical addresses are reached through `phys_to_virt()`. Each
+process has its own page directory whose kernel half is shared and whose user half is
+private. File descriptors are small integers indexing a per-process table; the
+generation-checked object handle behind each entry is kernel-internal. On top of that sits
+a Unix-style VFS with a mount table, inodes and files, serving MUPIXFS at `/` and a
+read-write FAT32 driver at `/disk`, plus a set of ring-3 servers that reach hardware
+through device capabilities.

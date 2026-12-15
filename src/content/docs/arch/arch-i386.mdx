@@ -1,6 +1,7 @@
 ---
 title: "i386 Architecture: Boot to Kernel Main"
-description: "The complete boot sequence on x86 today: Multiboot entry, the bootstrap identity/direct map, the jump to the higher half, GDT/TSS/LDT, IDT and interrupts, the Multiboot memory map, and the moment arch_init() hands control to kmain()."
+description: "The complete boot sequence on i386: Multiboot entry, the bootstrap identity/direct map, the jump to the higher half, GDT/TSS/LDT, IDT and interrupts, ACPI/APIC/SMP bring-up, the Multiboot memory map, and the moment arch_init() hands control to kernel_main()."
+updatedAt: 2026-12-15
 ---
 
 import Table from '../../../components/DocTable.astro';
@@ -11,7 +12,7 @@ Before the kernel can allocate memory, schedule tasks, or run a shell, the CPU m
 coaxed out of its power-on state into a controlled environment. On i386, this means
 setting up segmentation, a bootstrap address space, interrupt handling, and a stack — all
 in assembly, all before a single line of C runs. This page walks the full path from the
-Multiboot header to `kmain()`.
+Multiboot header to `kernel_main()`.
 
 # What Gets Built Here
 
@@ -50,6 +51,22 @@ The architecture-specific boot is spread across these files:
         "arch/i386/kernel/arch_init.c",
         "Orchestration: calls each init step in order",
       ],
+      [
+        "arch/i386/kernel/smp.c + ap_trampoline.asm",
+        "Application-processor bring-up (real mode trampoline, per-CPU state)",
+      ],
+      [
+        "arch/i386/acpi/, apic/",
+        "RSDP/XSDT/FADT/MADT parsing, LAPIC/IOAPIC, LAPIC timer calibration",
+      ],
+      [
+        "arch/i386/drivers/pci.c + virtio_gpu.c + virtio_net.c",
+        "PCI enumeration (mechanism #1), virtio-gpu framebuffer, virtio-net",
+      ],
+      [
+        "arch/i386/kernel/fb.c + console.c",
+        "Framebuffer text console and the arch console backend",
+      ],
     ],
   }}
 />
@@ -57,11 +74,18 @@ The architecture-specific boot is spread across these files:
 By the end of `arch_init()`, the system has:
 
 - A valid GDT with kernel and user segments, a TSS for ring transitions, and an LDT
-- A remapped PIC and a ticking PIT at 100 Hz
+- FPU/SSE state enabled for ring 3 (the kernel itself never executes FP instructions)
+- A remapped PIC and a ticking PIT at 100 Hz, plus ACPI/APIC/IOAPIC bring-up when
+  available (the LAPIC timer then owns the tick)
 - 256 wired interrupt gates plus the `int 0x80` syscall gate
-- A higher-half kernel with all usable RAM direct-mapped at `0xC0000000`
-- A bitmap physical memory manager, a heap allocator, and a round-robin scheduler
-- A probed ATA disk (if QEMU was given one) and the MUPIXFS initrd parsed
+- A higher-half kernel with RAM direct-mapped at `0xC0000000` (up to
+  `DIRECT_MAP_LIMIT`, 896 MiB) and a 128 MiB device MMIO window above it
+- A bitmap physical memory manager, a 4 MiB heap allocator, and the SMP scheduler with
+  per-CPU run queues
+- Secondary CPUs online (when QEMU has more than one)
+- A probed ATA disk, PCI devices, a virtio-net device, a framebuffer console if the
+  bootloader set a graphics mode, and a seeded CSPRNG
+- The MUPIXFS initrd handed to the generic `kernel_main()`
 
 # The Multiboot Contract
 
@@ -320,6 +344,10 @@ void pic_remap()
 
 After this, hardware IRQ 0 fires vector 0x20, IRQ 1 fires 0x21, and so on.
 
+The remap is still done, but on a machine with an ACPI MADT the IOAPIC takes over
+routing and the LAPIC delivers the interrupts. The PIC path remains the fallback when
+`apic_init()` cannot enable the APIC.
+
 # The PIT Timer
 
 The Programmable Interval Timer (Intel 8254) is configured to fire IRQ 0 at 100 Hz:
@@ -336,6 +364,13 @@ void timer_init(uint32_t frequency)
 
 The base frequency is 1,193,180 Hz. Dividing by 100 gives 11,931 (`0x2E9B`), so the PIT
 fires about once every 10 ms.
+
+On an APIC system the tick moves to the LAPIC timer: `lapic_timer_calibrate()` measures
+its frequency once on the BSP (against the ACPI PM timer, with the PIT as fallback),
+`sched_init()` then runs, and `lapic_timer_start()` starts a periodic 100 Hz timer on
+every CPU. The IOAPIC's PIT line is masked at the same time so exactly one tick source
+remains per CPU. The PIT code stays for machines without an APIC and for the early boot
+window before the LAPIC timer exists.
 
 # The Vector Table
 
@@ -451,46 +486,52 @@ user code cannot call them via `int`. `idt_init()` does not enable interrupts it
 ```c
 void interrupt_handler(struct regs *r)
 {
-    if (r->int_no == 14)
-    {
-        vm_handle_fault(r);
-        return;
-    }
+    if (r->int_no == LAPIC_SPURIOUS_VECTOR)
+        return;                       // never EOI a spurious LAPIC interrupt
+
+    if (r->int_no == 14) { vm_handle_fault(r); return; }  // page fault
+    if (r->int_no == 7)  { fpu_device_not_available(r); return; } // #NM: lazy FPU
 
     if (r->int_no < 32)
-    {
-        const char *name = (r->int_no <= 18) ? exception_names[r->int_no] : "Reserved";
-        panic(name);
-    }
+        panic(exception_name(r->int_no));
 
     if (r->int_no >= 32 && r->int_no <= 47)
     {
         switch (r->int_no)
         {
-        case IRQ0: sched_tick();      break; // Timer tick -> reschedule
-        case IRQ1: keyboard_handler(r); break; // Keyboard input
+        case IRQ0:
+            if (apic_enabled()) lapic_eoi(); else outb(PIC1_CMD, PIC_EOI);
+            sched_tick();             // EOI before the scheduler may switch
+            return;
+        case IRQ1: keyboard_handler(r); break;
         default: break;
         }
 
-        if (r->int_no >= 40)
-            outb(PIC2_CMD, PIC_EOI);
-        outb(PIC1_CMD, PIC_EOI);
+        if (apic_enabled()) lapic_eoi();
+        else { if (r->int_no >= 40) outb(PIC2_CMD, PIC_EOI);
+               outb(PIC1_CMD, PIC_EOI); }
     }
 }
 ```
 
-Three paths:
+The paths:
 
 **Vector 14 (Page Fault):** forwarded to the virtual memory manager and handled
 immediately (`return`). The paging document covers `vm_handle_fault()`: a fault from ring
 3 kills only the faulting task, while a fault from ring 0 panics.
 
-**Vectors 0–31 (Exceptions):** fatal errors. The kernel panics with the exception name.
+**Vector 7 (#NM):** the FPU is lazily context-switched: the scheduler sets CR0.TS on every
+switch, and the first FP instruction traps here so the kernel can restore the task's
+FXSAVE image.
+
+**Vectors 0–31 (Exceptions):** otherwise fatal. The kernel panics with the exception
+name.
 
 **Vectors 32–47 (IRQs):** the timer fires `sched_tick()` for preemption; the keyboard
-fires `keyboard_handler()` to buffer input. After handling, the End-Of-Interrupt (EOI)
-byte is sent to the PIC. IRQs from the slave PIC (8–15) require EOI to both the slave and
-the master.
+fires `keyboard_handler()` to buffer input. The EOI is delivered before the timer calls
+into the scheduler, because the task may resume on another CPU and an EOI must come from
+the CPU that received the interrupt. With an APIC that is a LAPIC EOI; otherwise the
+8259 path still needs EOI to both slave and master for IRQs 8–15.
 
 # arch_init: Bringing It All Together
 
@@ -501,47 +542,55 @@ initialization step in the correct order:
 ```c
 void arch_init(unsigned int magic, uint32_t mb_info_phys)
 {
+    __stack_chk_guard = stack_chk_mix(rdtsc());   // canary before any call
+
     if (magic != MULTIBOOT_MAGIC)
         panic("arch_init: Wrong MULTIBOOT_MAGIC");
 
     multiboot_info_t *mb_info = (multiboot_info_t *)phys_to_virt(mb_info_phys);
 
+    percpu_init();                    // per-CPU descriptors before the BSP GDT
     gdt_init();
     idt_init();
+    arch_fpu_init();                  // enable SSE for ring 3 only
     asm volatile("sti");
 
-    bool memmap_built = false;
-    boot_memmap_t memmap;
-    boot_mem_region_t regions[PMM_MAX_REGIONS];
-    pmm_reserved_region_t reserved[PMM_MAX_RESERVED];
+    multiboot_build_memmap(mb_info, ...);   // regions + reserved ranges
+    pmm_init(&memmap);                     // bitmap over the managed span
+    paging_init(&memmap, mb_info);          // higher-half direct map, installs CR3
+    mmio_init();                           // reserve the device MMIO window
+    vm_init();                             // verify the kernel directory
+    kmalloc_init(KMALLOC_DEFAULT_SIZE);    // 4 MiB contiguous heap
 
-    memmap_built = multiboot_build_memmap(mb_info, regions, PMM_MAX_REGIONS,
-                                          reserved, PMM_MAX_RESERVED, &memmap);
-    if (!memmap_built)
-        panic("arch_init: Failed to build memory map");
-
-    pmm_init(&memmap);            // bitmap over the 1 GiB window
-    paging_init(&memmap);         // higher-half direct map, installs CR3
-    vm_init();                    // verify the kernel directory
-    kmalloc_init(KMALLOC_DEFAULT_SIZE);  // 4 MiB contiguous heap
-    ata_init();                   // probe IDE disks
+    acpi_init();                           // RSDP/XSDT/FADT/MADT
+    apic_init();                           // LAPIC + IOAPIC
+    if (apic_enabled())
+        lapic_timer_calibrate();            // measure the LAPIC timer once
 
     sched_init();
+    if (apic_enabled()) {
+        lapic_timer_start();                // the tick source
+        ioapic_route_irq(0, true);          // mask the PIT line
+    }
+    smp_init();                            // start the APs
 
-    if ((mb_info->flags & (1 << 3)) && mb_info->mods_count > 0)
-    {
-        multiboot_module_t *mod =
-            (multiboot_module_t *)phys_to_virt(mb_info->mods_addr);
+    ata_init();                            // probe IDE disks
+    pci_init();                            // enumerate PCI
+    virtio_net_probe();                    // virtio-net over virtio-pci
+    arch_fb_init(mb_info);                 // framebuffer console if available
+    console_init();
 
-        /* The whole initrd must be inside the direct-map window. */
-        if (mod->mod_start >= DIRECT_MAP_LIMIT || mod->mod_end > DIRECT_MAP_LIMIT)
-            panic("arch_init: initrd above the direct-map window");
+    net_set_tick_source(sched_get_ticks);
+    virtio_net_init(10.0.2.15, 255.255.255.0, 10.0.2.2);
+    random_init();                         // seed the CSPRNG
 
-        mupixfs_init(phys_to_virt(mod->mod_start));
+    boot_info_t info = { .disk = block_first(), .timer_running = true };
+    if (mb_info has an initrd module inside the direct map) {
+        info.initrd = phys_to_virt(mod->mod_start);
+        info.initrd_size = mod->mod_end - mod->mod_start;
     }
 
-    extern void kmain(void);
-    kmain();
+    kernel_main(&info);                    // generic boot policy
 }
 ```
 
@@ -554,9 +603,10 @@ void arch_init(unsigned int magic, uint32_t mb_info_phys)
 
 The magic check is the first line of defense. If the loader did not hand over the kernel correctly, the kernel stops immediately rather than executing with corrupted state.
 
-After `arch_init()` calls `kmain()`, the architecture-specific boot is complete: protected
-mode, higher-half paging, interrupts firing, and memory allocators ready. `kmain()` spawns
-the first user process and the system comes to life.
+After `arch_init()` calls `kernel_main()`, the architecture-specific boot is complete:
+protected mode, higher-half paging, interrupts firing, SMP online, and memory allocators
+ready. The generic `kernel_main()` sets up the object manager and mounts, runs the boot
+self-test, and starts the first user process; the system comes to life.
 
 # What Happens If It Goes Wrong
 
@@ -564,7 +614,7 @@ the first user process and the system comes to life.
 - **No Multiboot memory map:** `multiboot_build_memmap()` returns false and `arch_init()`
   panics rather than guessing from `mem_lower`/`mem_upper`.
 - **CPU exceptions during init:** caught by `interrupt_handler` and forwarded to `panic()`.
-- **Missing initrd module:** `mupixfs_init()` is skipped; `kmain()` will fail to load
+- **Missing initrd module:** the initrd is left empty; `kernel_main()` cannot load
   `init` and the system will idle.
 
 # Key Design Decisions
@@ -583,7 +633,7 @@ the first user process and the system comes to life.
       ],
       [
         "Higher-half kernel",
-        "The whole 1 GiB physical window is reachable at a fixed virtual base, so pointer arithmetic between physical and virtual is a constant offset",
+        "RAM is reachable at a fixed virtual base (896 MiB of direct map, with the device MMIO window above it), so pointer arithmetic between physical and virtual is a constant offset",
       ],
       [
         "Dummy error codes for all exceptions",
@@ -603,7 +653,7 @@ the first user process and the system comes to life.
 
 # What Comes Next
 
-Once `arch_init()` returns into `kmain()`, the kernel moves into architecture-independent
+Once `arch_init()` returns into `kernel_main()`, the kernel moves into architecture-independent
 territory. The next document — Paging — dives into how `paging_init()` builds the direct
 map and how per-process address spaces work, then Kernel Memory Management covers the
 physical allocator and the heap.

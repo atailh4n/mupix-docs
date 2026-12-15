@@ -1,6 +1,7 @@
 ---
 title: "Get Started"
-description: "Install the toolchain, build MUPIX out-of-tree, test it, and run it in QEMU with an optional FAT32 disk."
+description: "Install the toolchain, build MUPIX out-of-tree for i386 or riscv64, test it, and run it in QEMU with an optional FAT32 disk."
+updatedAt: 2026-12-15
 ---
 
 import Table from '../../components/DocTable.astro';
@@ -30,23 +31,25 @@ Everything from here on is run from inside the `mupix/` directory.
 
 ## Step 2 — Install the Toolchain
 
-MUPIX is built with **clang/lld** and **NASM**, not with a GCC cross-compiler. The kernel
-is compiled for the `i386-elf` target (`clang --target=i386-elf`), and the user-space
-programs are compiled with plain `-m32`; both are handled by the Makefile.
+MUPIX is built with **clang/lld**, not with a GCC cross-compiler. i386 assembly needs
+**NASM**; the riscv64 port does not. The kernel and userland targets are selected by the
+arch `make.config` files, so one clang installation builds both.
 
 ```bash
 # Debian / Ubuntu / WSL
 sudo apt update
-sudo apt install clang lld nasm make qemu-system-x86
+sudo apt install clang lld nasm make qemu-system-x86 qemu-system-misc
 
 # Arch Linux
 sudo pacman -S clang lld nasm make qemu
 
 # Fedora
-sudo dnf install clang lld nasm make qemu-system-x86
+sudo dnf install clang lld nasm make qemu-system-x86 qemu-system-riscv
 ```
 
-For building a bootable ISO you also need GRUB's rescue tool and xorriso:
+`qemu-system-misc` (Debian) / the riscv package (Fedora) provides
+`qemu-system-riscv64`; you only need it for the riscv64 port. For a bootable i386 ISO you
+also need GRUB's rescue tool and xorriso:
 
 ```bash
 # Debian / Ubuntu
@@ -55,6 +58,9 @@ sudo apt install grub-pc-bin xorriso
 sudo dnf install grub2-tools-extra xorriso
 ```
 
+For the optional disk targets you need `mkfs.fat` (dosfstools) and `mcopy` (mtools), and
+`make musl` needs `git` plus network access.
+
 Verify the essentials:
 
 ```bash
@@ -62,15 +68,16 @@ clang --version
 ld.lld --version
 nasm --version
 qemu-system-i386 --version
+qemu-system-riscv64 --version   # only for ARCH=riscv64
 ```
 
 <Accordion title="Why clang instead of a GCC cross-compiler?">
 
 Older versions of MUPIX used a hand-built `i686-elf-gcc`. The current build uses clang,
 which is a cross-compiler by nature: `--target=i386-elf` selects 32-bit x86 code with an
-ELF output format, and the host clang can do this without a separate compiler build. The
-linker is `ld.lld`, which understands the same target through `-m elf_i386` and the
-linker script at `arch/i386/linker.ld`.
+ELF output format, and `--target=riscv64-unknown-elf` does the same for RISC-V, without a
+separate compiler build. The linker is `ld.lld`, which understands both targets
+(`-m elf_i386`, `-m elf64lriscv`) and the arch linker scripts.
 
 </Accordion>
 
@@ -79,55 +86,70 @@ linker script at `arch/i386/linker.ld`.
 From the `mupix/` directory:
 
 ```bash
-make ARCH=i386
+make ARCH=i386      # the default
+make ARCH=riscv64
 ```
 
-`ARCH` defaults to `i386`, so plain `make` does the same thing. `./build_i386.sh` is a
-thin wrapper around it.
+`ARCH` defaults to `i386`, so plain `make` builds the i386 kernel and initrd. There is no
+wrapper script.
 
 The build is **out-of-tree**: every object, dependency file, binary and host tool goes
-under `build/`. The source tree stays clean; at the end two convenience symlinks are
-placed in the project root:
+under `build/`. The source tree stays clean; nothing is symlinked into the project root.
 
-- `kernel.bin` → `build/i386/kernel.bin` — the kernel binary
-- `mupixfs.img` → `build/i386/mupixfs.img` — the initrd containing `init`, `shell`,
-  `dmesg`, `ps` and `mem`
+- `build/i386/kernel.bin` and `build/i386/mupixfs.img` (the initrd containing `init`,
+  `shell`, the servers and the programs)
+- `build/riscv64/kernel.bin` with the userland initrd embedded in the image
 
 <Feedback
   icon
   variant="danger"
   title="Build failed?"
-  description="The most common cause is a missing tool. Check that clang, ld.lld and nasm are installed and on PATH. The kernel target needs clang's i386-elf support; a distro-packaged clang includes it."
+  description="The most common cause is a missing tool. Check that clang, ld.lld and (for i386) nasm are installed and on PATH. The kernel target needs clang's i386-elf or riscv64 support; a distro-packaged clang includes both."
 />
 
-Two build toggles are available:
+The build toggles (all default to off except `ENABLE_KMSG` and the per-arch
+`ENABLE_KERNEL_NET`) are:
 
 ```bash
-make ARCH=i386 ENABLE_KMSG=0    # exclude the kernel log ring buffer
-make ARCH=i386 ENABLE_VFS=0     # build without the VFS configuration flag
+make ARCH=i386 ENABLE_KMSG=0          # exclude the kernel log ring buffer
+make ARCH=i386 ENABLE_EXEC_TRACE=1    # log failed execs
+make ARCH=i386 ENABLE_EXIT_TRACE=1    # log every process exit
+make ARCH=i386 ENABLE_DAG_DEMO=1      # run the dependency-graph demo at boot
+make ARCH=i386 ENABLE_DISPLAY_DEMO=1  # hand the session to the display server
+make ARCH=i386 ENABLE_KERNEL_NET=0    # give the NIC up (riscv64: netsrv owns it; i386: netsrv cannot)
 ```
+
+`ENABLE_KERNEL_NET` defaults to 1 on i386 (ring 3 cannot reach PCI config space) and 0 on
+riscv64 (the `netsrv` owns virtio-net there).
 
 ## Step 4 — Run in QEMU
 
 The Makefile has ready-made targets:
 
 ```bash
-make run           # curses display, serial to stdio
-make run-headless  # no display, serial only
+make run           # interactive display
+make run-headless  # serial only
+make run-disk      # boot with a FAT32 disk at /disk
 ```
 
-Both depend on the build and pass the artifacts from `build/i386/`. The equivalent manual
-command is:
+`make run` uses a curses VGA console on i386 and `-nographic` on riscv64; both depend on
+the build and pass the artifacts from `build/$(ARCH)/`. The equivalent manual commands
+are:
 
 ```bash
+# i386
 qemu-system-i386 \
   -kernel build/i386/kernel.bin \
   -initrd build/i386/mupixfs.img \
   -serial stdio \
   -display curses
+
+# riscv64 (the initrd is embedded in the kernel)
+qemu-system-riscv64 -M virt -m 128M -nographic \
+  -kernel build/riscv64/kernel.bin
 ```
 
-What each flag does:
+What each i386 flag does:
 
 <Table
   data={{
@@ -139,7 +161,7 @@ What each flag does:
       ],
       [
         "-initrd mupixfs.img",
-        "Load the filesystem image as a Multiboot module — this is where init, shell and the other programs live",
+        "Load the filesystem image as a Multiboot module — this is where init, shell, the servers and the other programs live",
       ],
       [
         "-serial stdio",
@@ -159,19 +181,26 @@ If everything worked you will see the MUPIX boot messages followed by a shell pr
   icon
   variant="success"
   title="MUPIX is running"
-  description="You should see kernel initialization messages and then a shell prompt. Type 'help' to see available commands (including ls and cat)."
+  description="You should see kernel initialization messages and then a shell prompt. Type 'help' to see the builtins and available programs."
 />
 
 ### Adding a disk for `/disk`
 
-At boot the kernel mounts the initrd at `/` and, if the first block device holds a FAT32
-volume, mounts that disk at `/disk`. With no disk attached, `/disk` simply is not mounted.
-To attach one, create a FAT32 image and pass it as an IDE drive:
+At boot the kernel mounts the initrd at `/` and, if the boot disk holds a FAT32 volume (a
+BPB at LBA 0 or a FAT32 partition in an MBR/GPT table), mounts it at `/disk`. With no disk
+attached, `/disk` simply is not mounted. The easiest way to get one:
+
+```bash
+make disk       # build/$(ARCH)/disk.img (64 MiB FAT32, DISK_MB overrides)
+make run-disk   # boot with it attached (ATA on i386, virtio-blk on riscv64)
+```
+
+Manual i386 equivalent:
 
 ```bash
 dd if=/dev/zero of=disk.img bs=1M count=64
 mkfs.vfat -F 32 disk.img
-# copy a file in (mtools), e.g. mcopy -i disk.img hello.txt ::
+mcopy -i disk.img hello.txt ::/          # copy a file in (mtools)
 qemu-system-i386 \
   -kernel build/i386/kernel.bin \
   -initrd build/i386/mupixfs.img \
@@ -179,9 +208,10 @@ qemu-system-i386 \
   -serial stdio -display curses
 ```
 
-You can then list it from the shell with `ls /disk` and read files with `cat /disk/NAME`.
+You can then list it from the shell with `ls /disk`, read files with `cat /disk/NAME`,
+and write with `touch`/`mkdir`/`rm`/redirection.
 
-## Building an ISO
+## Building an ISO (i386)
 
 ```bash
 make iso
@@ -196,6 +226,9 @@ it with:
 qemu-system-i386 -cdrom mupix.iso -serial stdio -display curses
 ```
 
+`make usb` copies the hybrid ISO to `build/mupix-usb.img`; the same image boots from a
+USB stick.
+
 ## Tests
 
 Host-side unit tests run on your Linux machine, not in QEMU:
@@ -205,15 +238,31 @@ make test-host    # runs scripts/run_tests.sh
 make test         # full kernel build + host tests
 ```
 
-There are currently eight suites: MUPIXFS, ELF32, libc string routines, the PMM
-allocator, the object manager, the block layer, the FAT32 core and the VFS core. Several
-of them compile the real kernel source against host libc, so they exercise the same code
-the kernel runs.
+There are currently thirty suites, including MUPIXFS, ELF32, libc strings, the PMM, the
+object manager, the block layer, FAT32, VFS, ACPI AML/MADT, FDT, the CSPRNG, errno
+mappings, VMAs, pipes, the shell parser, uname, framebuffer helpers, PCI, display packing,
+the DAG core, clone flags, time helpers, the network stack, the input keymap, the
+partition scanner, device helpers, the block-server client, comm names and stdio line
+buffering. Several compile the real kernel source against host libc, so they exercise the
+same code the kernel runs.
+
+## SDK and musl
+
+```bash
+make sdk                # stage headers, ABI.md, VERSION and examples under build/sdk
+make ARCH=i386 sdk-examples
+make ARCH=riscv64 sdk-examples
+
+make musl               # fetch and build musl 1.2.5 for riscv64 (needs git + network)
+make musl-run           # boot a riscv64 kernel whose initrd carries the musl examples
+```
+
+The musl checkout lives under `build/tools/musl`; nothing is vendored in the tree.
 
 ## Clean and Rebuild
 
 ```bash
-make clean       # remove build/ and the root symlinks
+make clean       # remove build/
 make distclean   # clean + remove mupix.iso
 make ARCH=i386
 ```
@@ -228,14 +277,15 @@ Now that MUPIX is running, the best order to explore the code is:
   data={{
     headers: [{ content: "Page" }, { content: "What it covers" }],
     rows: [
-      ["arch-i386", "The boot sequence — from Multiboot handoff to kernel main"],
-      ["paging", "How the higher-half direct map and per-process address spaces work"],
+      ["arch-i386", "The i386 boot sequence — from Multiboot handoff to kernel main"],
+      ["adding-an-arch", "How the arch layer is structured, with i386 and riscv64 as examples"],
+      ["paging-and-vmm", "How the higher-half direct map and per-process address spaces work"],
       ["kernel-mm", "Physical memory manager, heap allocator, and VMM"],
-      ["multitasking", "How the scheduler, fork/exec and context switching work"],
+      ["multitasking", "Processes, threads, clone/futex, the SMP scheduler and context switching"],
       ["syscalls", "How user programs communicate with the kernel"],
       ["filesystem", "The MUPIXFS initrd format"],
-      ["vfs", "Mounts, inodes, files, object handles and descriptors"],
-      ["fat32", "The block layer, ATA disk and the read-only FAT32 driver"],
+      ["vfs", "Mounts, inodes, files, objects and descriptors"],
+      ["fat32", "The block layer, ATA/virtio-blk and the FAT32 driver"],
     ],
   }}
 />

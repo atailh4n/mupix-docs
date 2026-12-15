@@ -1,15 +1,17 @@
 ---
 title: "Block Devices and FAT32"
-description: "How MUPIX talks to disks: the generic block layer, the polled ATA PIO driver with LBA28/48 and 4Kn detection, the read-only FAT32 core and its VFS adapter mounted at /disk."
+description: "How MUPIX talks to disks: the generic block layer, the polled ATA PIO driver on i386 (virtio-blk on riscv64), MBR/GPT partition discovery, and the read/write FAT32 core with its VFS adapter mounted at /disk."
+updatedAt: 2026-12-15
 ---
 
 import Table from '../../../components/DocTable.astro';
 import Feedback from '../../../components/DocFeedback.astro';
 import Accordion from '../../../components/DocAccordion.astro';
 
-The initrd lives in RAM, but MUPIX can also read a real disk. Three layers make that
-possible: a generic **block layer**, an **ATA PIO** driver for IDE disks, and a read-only
-**FAT32** filesystem exposed through the VFS at `/disk`. This page covers all three.
+The initrd lives in RAM, but MUPIX can also use a real disk. The stack has four layers: a
+generic **block layer**, a disk driver (**ATA PIO** on i386, **virtio-blk** on riscv64),
+a **partition scanner**, and a read/write **FAT32** filesystem exposed through the VFS at
+`/disk`. This page covers all of them.
 
 ## The Block Layer
 
@@ -44,7 +46,26 @@ the head of the list.
   (direct-mapped) addresses;
 - a zero-length request inside the device is a successful no-op.
 
-The layer knows nothing about filesystems or on-disk formats.
+The layer knows nothing about filesystems or on-disk formats. Drivers register into it:
+ATA disks as `hda`..`hdd` on i386, virtio-blk devices as `vda`... on riscv64. The ring-3
+block server (`user/blksrv`) can also own a second disk and serve it over IPC, but the
+kernel's `/disk` mount keeps using its own device.
+
+## The Partition Scanner
+
+`kernel/block/partition.c` finds the filesystem inside a disk image:
+
+- A FAT BPB at LBA 0 wins first: the whole disk is the volume (the "superfloppy"
+  layout `make disk` creates).
+- Otherwise the MBR is scanned: the four primary entries, then the extended-partition
+  chain, with the start LBAs validated against the device size.
+- GPT is recognised too: the protective MBR, the header CRC, and the entry array with
+  its own CRC.
+
+`partition_subdev_init()` then wraps one partition in a sub-device that renumbers it to
+sector 0, so the FAT32 driver never has to know about partition tables. `/disk` is
+mounted from the first FAT32 partition; the boot log names it (for example
+`MBR partition 1 at LBA 2048`).
 
 ## The ATA PIO Driver
 
@@ -69,8 +90,9 @@ Probe details:
   with a 512-byte *logical* sector, so the logical size stays 512.
 
 Reads and writes are split into chunks of at most 255 sectors (the 8-bit count register).
-Writes finish with a cache-flush command. The driver therefore implements writes, but no
-current filesystem uses them.
+Writes finish with a cache-flush command. The FAT32 driver above uses both directions, and
+the ring-3 block server drives the same ATA command block through a port-I/O capability on
+i386 (virtio-blk through an MMIO window on riscv64).
 
 ## The FAT32 Core
 
@@ -159,23 +181,34 @@ cluster-level API. It keeps the core free of VFS types.
 
 - `fat32_vfs_mount()` allocates a `fat32_volume_t` into `sb->data`, mounts it, and creates the root inode from `volume->root_cluster`.
 - Each inode's private data holds the volume, first cluster, size, attributes and a sequential-read hint (`last_pos`, `last_cluster`, `last_index`). The hint is never authoritative: it is used only when the requested position matches exactly, and any mismatch falls back to `fat32_open_at()`.
-- `lookup`, `readdir`, `read` and `stat` are implemented; `write`, `create`, `unlink` and `mkdir` are `NULL`. The filesystem is **read-only**.
+- `lookup`, `readdir`, `read`, `write`, `stat`, `create`, `unlink`, `mkdir` and
+  `truncate` are implemented: the filesystem is **read/write**. (There is no `rmdir`
+  yet.) `write` keeps a cluster cursor in the inode so appending does not re-walk the
+  chain from the start on every call.
+- Ownership and modes are synthesized: the mount is root/root, directories `0755`,
+  files `0644` (write bits cleared when the FAT read-only attribute is set). The VFS
+  enforces them, so a non-root user can read but not modify `/disk`.
 - `destroy_inode` frees the private data; `destroy_super` frees the volume.
 
 At boot:
 
 ```
-ata_init()
-  └─ probe hda..hdd → block_register()
+ata_init() / virtio_blk_init()
+  └─ probe disks → block_register()
 
-kmain → boot_mounts()
+kernel_main → boot_mounts()
   ├─ vfs_mount("/", mupixfs)
-  └─ block_first() → vfs_mount("/disk", fat32)
-        └─ fat32_mount() validates the BPB, FAT[0], FAT[1], FSInfo
-             └─ root inode = volume->root_cluster
+  └─ block_first() → boot_mount_disk()
+        ├─ BPB at LBA 0?            → mount the whole disk
+        └─ else partition_scan()   → first FAT32 partition
+             └─ vfs_mount("/disk", fat32)
+                  └─ fat32_mount() validates the BPB, FAT[0], FAT[1], FSInfo
+                       └─ root inode = volume->root_cluster
 ```
 
-The shell can then use `ls /disk` and `cat /disk/FILE`.
+The shell can then use `ls /disk`, `cat /disk/FILE`, and `touch`/`mkdir`/`rm`/redirection
+to modify it. In a normal boot the ring-3 `blksrv` and `fssrv` also run on a second disk
+with the same FAT32 core compiled for user space; `/disk` stays on the kernel mount.
 
 ## Limits
 
@@ -184,20 +217,12 @@ The shell can then use `ls /disk` and `cat /disk/FILE`.
     headers: [{ content: "Limit" }, { content: "Details" }],
     rows: [
       [
-        "Read-only filesystem",
-        "The FAT32 core and VFS adapter have no write path; ATA writes exist but are unused",
-      ],
-      [
-        "Volume must start at LBA 0",
-        "The driver reads the BPB at offset 0 of the block device; there is no MBR/GPT partition-table parsing",
-      ],
-      [
         "FAT32 only",
         "FAT12, FAT16 and exFAT are rejected by the cluster-count rule",
       ],
       [
-        "No timestamps or attributes exposed",
-        "Only the directory bit affects the VFS node type",
+        "No timestamps exposed",
+        "Only the directory and read-only attribute bits affect the VFS node type and write mode",
       ],
       [
         "ASCII case folding only",
@@ -212,8 +237,12 @@ The shell can then use `ls /disk` and `cat /disk/FILE`.
         "Enforced at mount",
       ],
       [
-        "Polled ATA only",
-        "No DMA, no interrupts, no hot-plug or partition rescan",
+        "No rmdir",
+        "unlink removes files only; there is no recursive delete or directory removal",
+      ],
+      [
+        "Polled ATA on i386",
+        "No DMA, no interrupts in the kernel ATA path; virtio-blk uses the virtqueue on riscv64. No hot-plug or partition rescan",
       ],
     ],
   }}
