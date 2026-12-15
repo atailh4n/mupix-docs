@@ -22,7 +22,7 @@ export default defineConfig({
 				{
 					icon: 'github',
 					label: 'GitHub',
-					href: 'https://github.com/atailh4n/mupix-kernel',
+					href: 'https://github.com/atailh4n/MUPIX',
 				},
 			],
 			sidebar: [
