@@ -22,7 +22,7 @@ export default defineConfig({
 				{
 					icon: 'github',
 					label: 'GitHub',
-					href: 'https://github.com/atailh4n/MUPIX',
+					href: 'https://github.com/atailh4n/mupix-kernel',
 				},
 			],
 			sidebar: [
@@ -46,6 +46,7 @@ export default defineConfig({
 					items: [
 						{ slug: 'memory/paging-and-vmm' },
 						{ slug: 'memory/kernel-mm' },
+						{ slug: 'memory/ownership' },
 					],
 				},
 				{

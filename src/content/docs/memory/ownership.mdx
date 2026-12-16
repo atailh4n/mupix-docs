@@ -1,0 +1,165 @@
+---
+title: "Memory Ownership & Failure Contracts"
+description: "The invariants behind kmalloc/kfree and the bitmap PMM: who owns a pointer or frame, how allocations fail, what kfree/pmm_free reject, and the ownership gaps still open."
+updatedAt: 2026-12-17
+---
+
+This page defines the contracts the kernel memory subsystem relies on today
+(`kernel/mm/kmalloc.c`, `kernel/mm/pmm.c`). Every other subsystem assumes
+these rules. It is written against the current implementation, including
+the gap that is not closed yet.
+
+See [Kernel Memory Management](/memory/kernel-mm) for the walkthrough of how
+both layers work internally. This page is the normative summary.
+
+## Failure contracts
+
+| Entry point | Failure behaviour |
+|-------------|-------------------|
+| `kmalloc(size)` | Returns `NULL`. Never panics. `size` overflow also returns `NULL`. |
+| `kmalloc_fatal(size, what)` | Panics with a diagnostic naming `what`. Only for boot/critical paths that cannot continue without the allocation. |
+| `kmalloc_init(heap_size)` | Panics on invalid size or when the PMM cannot provide a contiguous span. |
+| `kfree(ptr)` | `kfree(NULL)` is a no-op. Any other invalid or duplicate pointer panics with a diagnostic. |
+| `pmm_alloc()` | Returns `0` when physical memory is exhausted. Never panics. Frame `0` is never a valid return value. |
+| `pmm_alloc_contiguous(n, &out)` | Returns `false` and leaves `*out` untouched when no run of `n` frames exists. |
+| `pmm_free(frame)` | Returns `true` when the frame was freed, `false` when the request was refused and logged to the console. The bitmap is not modified on refusal. |
+| `pmm_mark_used(addr, len)` | No failure mode; the range is clamped to the managed window. |
+
+Every caller of `kmalloc()` or `pmm_alloc()` must handle failure. Callers
+that cannot continue use an explicit fatal policy (`kmalloc_fatal()`,
+`panic()`), never an unchecked dereference.
+
+## Heap: `kmalloc` / `kfree`
+
+### Layout
+
+- One contiguous physical span obtained once from
+  `pmm_alloc_contiguous()` and reached through `phys_to_virt()`.
+- An address-ordered doubly-linked list of blocks that exactly partitions
+  `[heap_start, heap_end)`. Each block has a private header followed by a
+  payload of `block->size` bytes.
+- Payloads start at `block + KMALLOC_HDR_SIZE`, where the header is rounded
+  up to `_Alignof(max_align_t)` (8 bytes on i386, 16 on riscv64). Because
+  the heap start is page-aligned and every payload size is rounded up to the
+  same alignment, every returned pointer satisfies `_Alignof(max_align_t)`.
+- `block->size` is always a multiple of the payload alignment.
+- The block header is private to `kmalloc.c`: `size`, `magic`, `flags`,
+  `prev`, `next`.
+
+### Ownership invariants
+
+1. A pointer returned by `kmalloc()` is owned by the caller until it is
+   passed to `kfree()`. It is aligned for any C type and remains readable
+   and writable until then.
+2. `kfree(ptr)` accepts only the exact payload start of a live block inside
+   `[heap_start + header, heap_end)`. Under the heap lock it validates:
+   - pointer alignment and heap bounds,
+   - the block magic,
+   - flag bits and size alignment,
+   - that the payload ends inside the heap,
+   - the previous/next links and physical adjacency, or that the list ends
+     match `heap_start`/`heap_end`.
+   Invalid pointers, interior pointers, misaligned pointers and stale
+   pointers to absorbed headers all panic before the list is touched.
+3. Double free is rejected: freeing an already-free block, or a block whose
+   header was absorbed by a coalesce, panics. Absorbed headers are poisoned
+   with `KMALLOC_MAGIC_ABSORBED`.
+4. Freeing coalesces in O(1) with the physically adjacent free predecessor
+   and successor (the block list is doubly linked), so two adjacent free
+   blocks never remain in the list.
+5. `kmalloc(size)` rounds `size` up with overflow checking, returns `NULL`
+   on overflow or when no free block fits, and never splits a tail smaller
+   than a header plus the minimum payload.
+6. Zero-size requests are legal and return distinct aligned pointers: they
+   reserve the minimum payload, not zero bytes.
+
+### Known limits
+
+- The heap is a single contiguous span; growing it or returning memory to
+  the PMM is not implemented.
+- Allocation is first-fit with an O(number of blocks) scan; there are no
+  size classes and no free lists.
+- Freed payload bytes are not poisoned (only absorbed headers are). Using a
+  freed pointer is a caller bug that validation cannot detect once the
+  memory is reused.
+
+## PMM: physical frames
+
+### Layout
+
+- Bit `N` of the bitmap describes frame `managed_base + N * 4096`.
+  `1` means used/reserved, `0` means free. Frame indices are relative to
+  `managed_base`, so RAM does not have to start at physical address zero.
+- Managed range: `[managed_base, managed_base + total_pages * 4096)`.
+  `max_phys_addr` is clamped to `DIRECT_MAP_LIMIT` and to the bootstrap
+  bitmap capacity; anything above is reported through
+  `pmm_stats_t.unmanaged_bytes`.
+- `pmm_free_frames()` counts every frame `pmm_alloc()` can still return,
+  including frames parked in the early page-table pool. Therefore
+  `used_frames + free_frames == total_frames`.
+
+### Ownership invariants
+
+1. `pmm_alloc()` returns a page-aligned frame inside the managed range, or
+   `0`. The caller owns that frame exclusively until `pmm_free()`.
+2. `pmm_alloc_contiguous(n, &addr)` returns the base address of `n`
+   consecutive owned frames; the caller owns the whole run and frees it
+   frame by frame (`pmm_free(addr + k * 4096)`).
+3. Frame `0` is reserved as the null-pointer guard on every architecture.
+   `pmm_free(0)` is always refused, so `0` remains an unambiguous failure
+   value for `pmm_alloc()`.
+4. `pmm_free(frame)` refuses and leaves the bitmap unchanged when:
+   - `frame` is not 4 KiB aligned,
+   - `frame` is `0`,
+   - `frame` is below `managed_base` or at/above the managed end,
+   - the frame's bit is already clear (double free).
+5. Allocation and free are serialized by `pmm_lock` (leaf lock, IRQs
+   saved). The search cursor is only a performance hint: allocation still
+   wraps and covers the whole bitmap, so first-fit correctness does not
+   depend on it. Freeing a frame below the cursor pulls the cursor back so
+   that frame is reused immediately. Fully used bytes are skipped as a unit
+   during scans.
+6. Boot reservations (kernel image, null guard, non-usable mmap entries,
+   gaps not described by the mmap, bootloader-owned ranges, early pool) are
+   recorded in the reservation log and checked by the boot self-check
+   (`PMM_SELF_CHECK`, enabled by default on both architectures).
+
+### Known gap: reserved vs. allocated ownership
+
+The single bitmap only distinguishes *used* from *free*, not *reserved*
+from *allocated*. `pmm_free()` can therefore clear the bit of a frame that
+was reserved at boot, or marked used at runtime with `pmm_mark_used()`,
+instead of having been returned by `pmm_alloc()`. This is an accounting
+hole, not a memory-safety bug in the PMM itself, and it is the next PMM
+ownership item: free must only accept frames this PMM handed out. Candidate
+fixes are a second never-free bitmap or an ownership tag per frame.
+
+## Cross-subsystem rules
+
+- Every kernel dereference of a physical address goes through
+  `phys_to_virt()`; the value returned by `pmm_alloc()` and friends is a
+  physical address, not a pointer.
+- Device MMIO mappings are never backed by PMM frames and must never be
+  passed to `pmm_free()`.
+- A mapping's existence and the ownership of its physical frame are
+  separate things: unmapping a page-table entry does not free the frame.
+  TLB shootdown and page-table reclamation are tracked by the
+  virtual-memory workstream.
+
+## Verification
+
+- `tests/test_pmm.c` compiles the real `kernel/mm/pmm.c` with a faked arch
+  memory layout, console and panic. It covers boot accounting, reservation,
+  full-allocation sweeps (no reserved frame is ever handed out), OOM as
+  `0`, unaligned/out-of-range/double-free refusal, contiguous runs,
+  `managed_base` offsets, direct-map clamping, invalid-map panics, and an
+  allocation/free benchmark (about 26 ns per alloc+free pair on the host
+  fixture).
+- `tests/test_kmalloc.c` compiles the real `kernel/mm/kmalloc.c` against a
+  fake 64 KiB heap. It covers alignment, overflow, zero-size and OOM
+  contracts, `kmalloc_fatal`, split/coalesce behavior, no-overlap checks,
+  and invalid/double-free panics (including after coalescing).
+- `PMM_SELF_CHECK` runs during boot and was verified in QEMU on both i386
+  and riscv64; both reach the shell with no PMM/kmalloc diagnostics.
+
+Both suites run from `make test-host`.

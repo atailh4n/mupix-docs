@@ -1,7 +1,7 @@
 ---
 title: "Kernel Memory Management"
-description: "How MUPIX tracks 4 KiB physical frames with an honest bitmap across the direct-map window (896 MiB on i386, a 1 GiB bitmap span on riscv64), and how the kmalloc heap is carved from a contiguous PMM span."
-updatedAt: 2026-12-15
+description: "How MUPIX tracks 4 KiB physical frames with an honest bitmap relative to the managed base, and how the doubly-linked first-fit kmalloc heap is carved from a contiguous PMM span and validates every free."
+updatedAt: 2026-12-17
 ---
 
 import Table from '../../../components/DocTable.astro';
@@ -70,9 +70,16 @@ static uint8_t bootstrap_bitmap[PMM_BOOTSTRAP_SIZE];  // 32 KiB in .bss
 static uint8_t *bitmap = bootstrap_bitmap;
 static size_t   bitmap_length;   // bytes actually used
 static size_t   total_pages;     // frames managed
+static size_t   alloc_cursor;    // search hint (rotation point)
+static phys_addr_t managed_base; // physical address of frame index 0
 static phys_addr_t max_phys_addr;
 static phys_addr_t unmanaged_bytes;
 ```
+
+Bit `N` describes frame `managed_base + N * 4096`, not physical address `N * 4096`.
+On i386 `managed_base` is 0; on riscv64 RAM starts at `0x80000000`, so the bitmap
+still covers the whole 1 GiB capacity instead of wasting its first half on addresses
+that do not exist.
 
 A set bit means **used/reserved**; a clear bit means **free/allocatable**. Because the
 bitmap is a static array in `.bss` inside the kernel image (which is itself reserved), it
@@ -123,8 +130,8 @@ if (bitmap_length > PMM_BOOTSTRAP_SIZE)
 ```
 
 **3. Reserve everything that must never be handed out.** Each reservation goes through
-`reserve_range()`, which both marks the bitmap and appends to a reservation log used by an
-optional boot-time self-check:
+`reserve_range()`, which both marks the bitmap and appends to a reservation log used by
+the boot-time self-check (`PMM_SELF_CHECK`, on by default and verified on both arches):
 
 ```c
 reserve_range(k_start, k_start + kernel_size);   // kernel image
@@ -165,45 +172,68 @@ pool_index = PMM_POOL_SIZE;
 
 ### Allocation and Freeing
 
-Allocation is a linear scan for the first clear bit, which is then set:
+Allocation scans from `alloc_cursor` and wraps once, skipping fully used bitmap bytes a
+unit at a time. When there is no memory left, `pmm_alloc()` returns `0` — it never panics:
 
 ```c
 phys_addr_t pmm_alloc(void)
 {
+    uint32_t flags;
+    spin_lock_irqsave(&pmm_lock, &flags);
+
+    phys_addr_t frame;
     if (pool_index > 0) {
         pool_index--;
-        return pool[pool_index];
+        frame = pool[pool_index];
+    } else {
+        frame = bitmap_alloc_frame();   // 0 when exhausted
     }
-    return bitmap_alloc_frame();   // first clear bit, or panic
+
+    spin_unlock_irqrestore(&pmm_lock, &flags);
+    return frame;
 }
 ```
 
-Unlike older versions of MUPIX, frames really can be returned:
+Frame 0 is always reserved as the null-pointer guard, so `0` is unambiguously "no frame".
+Freeing validates the caller's frame and refuses bad requests without touching the bitmap:
 
 ```c
-void pmm_free(phys_addr_t frame)
+bool pmm_free(phys_addr_t frame)
 {
-    // ... bounds check ...
-    if (!(bitmap[byte] & bit)) {
-        console_puts("DOUBLE FREE at frame: ...");
-        panic("PMM: Double free detected");
-    }
-    bitmap[byte] &= ~bit;
+    if (frame & (PMM_FRAME_SIZE - 1))      // unaligned
+        return reject_free(frame, "unaligned address");
+    if (frame == 0)                        // null-pointer guard
+        return reject_free(frame, "null-pointer guard frame");
+    if (outside_managed_range(frame))      // below managed_base or >= managed end
+        return reject_free(frame, "outside the managed range");
+    if (!bitmap_test(page))                // already free
+        return reject_free(frame, "double free");
+
+    bitmap_clear(page);
+    if (page < alloc_cursor)               // reuse freed frames immediately
+        alloc_cursor = page;
+    return true;
 }
 ```
 
-There is also `pmm_alloc_contiguous(num_frames, &out)`, a first-fit scan for a run of
-clear bits. The heap uses it to get one physically contiguous span.
+Refused frees log a diagnostic and return `false`; the bitmap stays unchanged, so a buggy
+caller cannot corrupt accounting. (The current single bitmap cannot distinguish a
+boot-reserved frame from an allocated one; closing that ownership gap is tracked in
+[Memory Ownership & Failure Contracts](/memory/ownership).)
+
+`pmm_alloc_contiguous(num_frames, &out)` is the first-fit run scanner with the same cursor
+and byte-skip behavior. The heap uses it to get one physically contiguous span.
 
 ### Accounting
 
 Because `total_pages` is derived from the managed top and `free_frames` is counted from
-the live bitmap, reserved frames are never reported as available:
+the live bitmap plus the frames parked in the early pool, reserved frames are never
+reported as available and `used_frames + free_frames == total_frames` always holds:
 
 ```c
 pmm_stats_t pmm_get_stats(void);   // total_frames, used_frames, free_frames, unmanaged_bytes
 size_t pmm_total_frames(void);
-size_t pmm_free_frames(void);
+size_t pmm_free_frames(void);      // frames pmm_alloc() can still return
 phys_addr_t pmm_max_phys(void);
 ```
 
@@ -212,123 +242,161 @@ managed span when one exists.
 
 ## The Heap: kmalloc
 
-`kernel/mm/kmalloc.c` implements a **first-fit linked-list allocator**. Every block of
-memory in the heap — free or allocated — carries a small header:
+`kernel/mm/kmalloc.c` implements a **first-fit linked-block heap allocator** (not a slab
+allocator). Every block of memory in the heap — free or allocated — carries a small
+private header:
 
 ```c
 typedef struct kmalloc_block {
-    size_t              size;    // usable bytes after this header
-    int                 is_free; // 1 = available, 0 = in use
-    struct kmalloc_block *next;  // next block in the list
+    size_t                size;   // payload bytes, multiple of KMALLOC_ALIGN
+    uint32_t              magic;  // KMALLOC_MAGIC_LIVE / _ABSORBED
+    uint32_t              flags;  // KMALLOC_FLAG_FREE
+    struct kmalloc_block *prev;   // address-ordered neighbour
+    struct kmalloc_block *next;
 } kmalloc_block_t;
 ```
 
-The heap is a singly-linked list of these blocks, laid out contiguously in physical
-memory (reached through the direct map):
+The heap is an address-ordered **doubly-linked** list of these blocks that exactly
+partitions `[heap_start, heap_end)` in a contiguous physical span (reached through the
+direct map). The payload starts at `block + KMALLOC_HDR_SIZE`, where the header is
+rounded up to `_Alignof(max_align_t)` — 8 bytes on i386, 16 on riscv64. Since the heap
+start is page-aligned and every payload size is rounded to the same alignment, every
+returned pointer satisfies `_Alignof(max_align_t)`:
 
 ```
 ┌─────────────┬──────────────────┬─────────────┬──────────────────┐
-│  Header     │   User data      │  Header     │   User data      │
+│  Header     │   Payload        │  Header     │   Payload        │
 │  size=1024  │   (1024 bytes)   │  size=256   │   (256 bytes)    │
-│  is_free=0  │                  │  is_free=1  │                  │
-│  next=──────┼──────────────────┘             │   ...            │
-└─────────────┘        └───────────────────────┘
+│  flags=used │                  │  flags=free │                  │
+│  prev/next  │                  │  prev/next  │                  │
+└─────────────┴──────────────────┴─────────────┴──────────────────┘
 ```
 
-`kmalloc()` returns a pointer to the **user data area** — the bytes immediately after the
-header. `kfree()` walks back `sizeof(kmalloc_block_t)` bytes to find the header.
+`kmalloc()` returns a pointer to the **payload** — the bytes immediately after the header.
+`kfree()` walks back `KMALLOC_HDR_SIZE` bytes to find the header and validates it.
 
 ### kmalloc_init: One Contiguous Span
 
 `arch_init()` calls `kmalloc_init(KMALLOC_DEFAULT_SIZE)` with a 4 MiB default:
 
 ```c
-#define KMALLOC_DEFAULT_SIZE (4 * 1024 * 1024)
+#define KMALLOC_ALIGN  ((size_t)_Alignof(max_align_t))
+#define KMALLOC_HDR_SIZE \
+    ((sizeof(kmalloc_block_t) + KMALLOC_ALIGN - 1) & ~(KMALLOC_ALIGN - 1))
 
 void kmalloc_init(size_t heap_size)
 {
+    if (heap_size < KMALLOC_HDR_SIZE + KMALLOC_MIN_PAYLOAD)
+        panic("kmalloc: heap size too small");
+    if (heap_size > (size_t)-1 - (PMM_FRAME_SIZE - 1))
+        panic("kmalloc: heap size overflow");
+
     size_t num_frames = (heap_size + PMM_FRAME_SIZE - 1) / PMM_FRAME_SIZE;
     phys_addr_t heap_phys;
-
-    if (!pmm_alloc_contiguous(num_frames, &heap_phys))
+    if (!pmm_alloc_contiguous(num_frames, &heap_phys) || heap_phys == 0)
         panic("kmalloc: not enough contiguous physical memory for heap");
 
-    /* The heap is a physical span from the PMM: reach it via the direct map. */
-    kmalloc_block_t *block = (kmalloc_block_t *)phys_to_virt(heap_phys);
-    block->size    = (num_frames * PMM_FRAME_SIZE) - sizeof(kmalloc_block_t);
-    block->is_free = 1;
-    block->next    = NULL;
+    const uintptr_t base = (uintptr_t)phys_to_virt(heap_phys);
+    kmalloc_block_t *block = (kmalloc_block_t *)base;
+    block->size  = num_frames * PMM_FRAME_SIZE - KMALLOC_HDR_SIZE;
+    block->magic = KMALLOC_MAGIC_LIVE;
+    block->flags = KMALLOC_FLAG_FREE;
+    block->prev  = NULL;
+    block->next  = NULL;
 
     heap_start = block;
+    heap_end   = base + num_frames * PMM_FRAME_SIZE;
     heap_initialized = 1;
 }
 ```
 
-There is no separate static-heap region and no region list: the heap is exactly the frames
-the PMM handed over, addressed through `0xC0000000 + phys`.
+`kmalloc_init()` panics on failure: at boot there is no heap to fall back to, so this is
+the explicit boot contract. There is no separate static-heap region and no region list:
+the heap is exactly the frames the PMM handed over, addressed through the direct map.
 
 ### kmalloc: First-Fit Allocation
 
 ```c
 void *kmalloc(size_t size)
 {
-    size = (size + 3) & ~3;   // align to 4 bytes
+    if (!heap_initialized)
+        return NULL;
+    if (size == 0)
+        size = KMALLOC_ALIGN;
+    if (size > (size_t)-1 - (KMALLOC_ALIGN - 1))
+        return NULL;                         // overflow
+    size = (size + KMALLOC_ALIGN - 1) & ~(KMALLOC_ALIGN - 1);
 
     kmalloc_block_t *curr = heap_start;
     while (curr) {
-        if (curr->is_free && curr->size >= size) {
-            // Split if the block is significantly larger than needed
-            if (curr->size > size + sizeof(kmalloc_block_t) + 8) {
-                kmalloc_block_t *new_block =
-                    (kmalloc_block_t *)((uint32_t)curr + sizeof(kmalloc_block_t) + size);
-                new_block->size    = curr->size - size - sizeof(kmalloc_block_t);
-                new_block->is_free = 1;
-                new_block->next    = curr->next;
-
+        if ((curr->flags & KMALLOC_FLAG_FREE) && curr->size >= size) {
+            const size_t remain = curr->size - size;
+            if (remain >= KMALLOC_HDR_SIZE + KMALLOC_MIN_PAYLOAD) {
+                kmalloc_block_t *split =
+                    (kmalloc_block_t *)(block_payload(curr) + size);
+                split->size  = remain - KMALLOC_HDR_SIZE;
+                split->magic = KMALLOC_MAGIC_LIVE;
+                split->flags = KMALLOC_FLAG_FREE;
+                split->prev  = curr;
+                split->next  = curr->next;
+                if (split->next)
+                    split->next->prev = split;
+                curr->next = split;
                 curr->size = size;
-                curr->next = new_block;
             }
-            curr->is_free = 0;
-            return (void *)((uint32_t)curr + sizeof(kmalloc_block_t));
+            curr->flags &= ~KMALLOC_FLAG_FREE;
+            return (void *)block_payload(curr);
         }
         curr = curr->next;
     }
-    panic("KMALLOC: Heap exhausted (Out of Memory)");
+    return NULL;                             // OOM is not a panic
 }
 ```
 
-Two details matter:
+Three details matter:
 
-**4-byte alignment.** `(size + 3) & ~3` rounds the request up to a multiple of 4. All
-kernel allocations are therefore 4-byte aligned at minimum.
+**Natural alignment.** Requests round up to `_Alignof(max_align_t)` (8 bytes on i386,
+16 on riscv64, matching the target's `long double`). The header is padded to the same
+alignment so the payload stays aligned across splits. Size arithmetic checks for overflow
+before rounding, so a huge request returns `NULL` instead of wrapping to a small one.
+
+**OOM contract.** `kmalloc()` returns `NULL`; it never panics. Callers check, or call
+`kmalloc_fatal(size, what)` when the allocation is boot/critical and cannot fail.
 
 **Block splitting.** If a large free block is found but only a small allocation is needed,
 the allocator splits it: the requested bytes become the allocated block and the remainder
-becomes a new free block. The threshold `sizeof(kmalloc_block_t) + 8` avoids creating a
-fragment too small to ever be useful.
+becomes a new free block. The threshold `KMALLOC_HDR_SIZE + KMALLOC_MIN_PAYLOAD` avoids
+creating a fragment too small to ever be useful.
 
-### kfree: Deallocation and Coalescing
+### kfree: Validation, Deallocation and Coalescing
 
-`kfree()` marks the block free and then walks the whole list merging adjacent free blocks:
+`kfree()` does not trust its argument. It checks alignment and heap bounds, then validates
+the header under the heap lock: magic, flags, size alignment, payload end inside the heap,
+and the `prev`/`next` links (or the list ends matching `heap_start`/`heap_end`). Invalid,
+interior, misaligned and double frees panic with a diagnostic before anything is modified:
 
 ```c
 void kfree(void *ptr)
 {
-    kmalloc_block_t *block = (kmalloc_block_t *)((uint32_t)ptr - sizeof(kmalloc_block_t));
-    block->is_free = 1;
+    if (!ptr)
+        return;
+    if (!heap_initialized) { /* report */ panic("kmalloc: free before init"); }
+    if (misaligned(ptr) || ptr < heap_start + KMALLOC_HDR_SIZE || ptr >= heap_end)
+        panic("kmalloc: invalid free");
 
-    kmalloc_block_t *curr = heap_start;
-    while (curr && curr->next) {
-        if (curr->is_free && curr->next->is_free) {
-            if ((uint32_t)curr + sizeof(kmalloc_block_t) + curr->size
-                == (uint32_t)curr->next) {
-                curr->size += sizeof(kmalloc_block_t) + curr->next->size;
-                curr->next  = curr->next->next;
-                continue;   // check the new next without advancing
-            }
-        }
-        curr = curr->next;
-    }
+    kmalloc_block_t *block = (kmalloc_block_t *)(ptr - KMALLOC_HDR_SIZE);
+    if (!block_is_valid_locked(block, ptr))
+        panic("kmalloc: invalid free");
+    if (block->flags & KMALLOC_FLAG_FREE)
+        panic("kmalloc: double free");
+
+    block->flags |= KMALLOC_FLAG_FREE;
+
+    // Merge with the free predecessor and successor in O(1); the list is doubly linked.
+    if (block->prev && (block->prev->flags & KMALLOC_FLAG_FREE))
+        merge_into(block->prev, block);      // absorbed header is poisoned
+    if (block->next && (block->next->flags & KMALLOC_FLAG_FREE))
+        merge_into(block, block->next);
 }
 ```
 
@@ -347,14 +415,15 @@ After coalescing B and C:
 [A: used 64B] [BC: free 384B] [D: used 32B]
 ```
 
-The adjacency check `curr + header + curr->size == curr->next` verifies the blocks are
-physically adjacent, not merely consecutive in the list.
+Because the list is doubly linked and address-ordered, coalescing touches only the freed
+block's two neighbours instead of walking the whole heap. An absorbed header is rewritten
+with `KMALLOC_MAGIC_ABSORBED`, so a stale pointer to it is rejected as an invalid free.
 
 <Feedback
   icon
   variant="info"
   title="One-pass vs. boundary-tag coalescing"
-  description="MUPIX uses one-pass coalescing: a single walk after every free. A more advanced technique is boundary-tag (Knuth) coalescing, where each block also has a footer, allowing O(1) merging with both neighbours. For an educational kernel with a fixed-size heap, one-pass is simpler and sufficient."
+  description="MUPIX merges only the freed block's neighbours; it does not use boundary tags (a footer per block). For an educational kernel with a fixed-size heap, neighbour merging is simpler and now O(1) per free. Allocation remains O(number of blocks)."
 />
 
 ## How the Layers Fit Together
@@ -376,8 +445,8 @@ arch_init()
        └─ pmm_alloc_contiguous() → one free block at phys_to_virt(heap)
 
 Later, anywhere in kernel:
-  kmalloc(size)  →  first-fit search → split if needed → return pointer
-  kfree(ptr)     →  mark free → coalesce adjacent blocks
+  kmalloc(size)  →  first-fit search → split if needed → return pointer (or NULL)
+  kfree(ptr)     →  validate header/links → mark free → coalesce neighbours
 ```
 
 ## What Is Not Implemented Yet
@@ -388,19 +457,23 @@ Later, anywhere in kernel:
     rows: [
       [
         "Growing the heap",
-        "Not supported — kmalloc panics when the 4 MiB span is exhausted instead of asking the PMM for more",
+        "Not supported — kmalloc returns NULL when the 4 MiB span is exhausted instead of asking the PMM for more; critical callers use kmalloc_fatal",
       ],
       [
         "Large allocation support (> single contiguous run)",
         "Not supported — the heap needs one physically contiguous span",
       ],
       [
-        "kmalloc alignment guarantees > 4 bytes",
-        "Not supported — needed for DMA buffers",
+        "Alignment guarantees above max_align_t",
+        "Payloads are aligned to _Alignof(max_align_t) (8 bytes on i386, 16 on riscv64); larger explicit alignments are not supported yet",
       ],
       [
-        "Heap integrity checking / canaries",
-        "Not present — heap corruption is silent",
+        "Heap payload poisoning / canaries",
+        "Not present — block headers carry magic values and link validation catches invalid/double frees, but a stale pointer to reused memory is not detected",
+      ],
+      [
+        "Distinguishing reserved frames from allocated frames",
+        "Not yet — the single bitmap means pmm_free can clear a boot-reserved or runtime-marked frame; see Memory Ownership & Failure Contracts",
       ],
       [
         "Managing RAM above the direct map / bitmap span",
