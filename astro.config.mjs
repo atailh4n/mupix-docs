@@ -97,7 +97,10 @@ export default defineConfig({
 				},
 				{
 					label: 'Reference',
-					items: [{ slug: 'reference/where-to-read-next' }],
+					items: [
+						{ slug: 'guides/contributing-workflow' },
+						{ slug: 'reference/where-to-read-next' },
+					],
 				},
 			],
 		}),

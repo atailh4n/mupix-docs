@@ -1,0 +1,70 @@
+---
+title: "Contributing Workflow"
+summary: "License headers, the MAINTAINERS file, patch style checking and the email-based patch flow used by MUPIX."
+updatedAt: "2026-12-17"
+navLabel: "Contributing"
+navIcon: "git-pull-request"
+---
+
+MUPIX follows the Linux kernel's conventions for receiving patches: people
+are found through a `MAINTAINERS` file, patches are mailed, and a style
+checker runs before anything is sent.
+
+## License and copyright headers
+
+Every source file starts with an SPDX identifier:
+
+```c
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (C) 2026 Ata İlhan Köktürk and MUPIX Contributors
+ */
+```
+
+- C sources and assembly use `//`; headers and linker scripts use the
+  `/* */` form; Makefiles, shell and Python use `#`.
+- The project is `GPL-2.0-only`. Files carrying another license (for example
+  the public-domain 8x8 font in `libc/src/font8x8.c`) keep their own terms.
+- A shebang stays on the first line, the header follows it.
+
+## The MAINTAINERS file
+
+`MAINTAINERS` at the repository root lists each subsystem with the Linux
+tags: `M:` (maintainer), `R:` (reviewer), `L:` (list), `S:` (status) and
+`F:` (file pattern). A trailing `/` in an `F:` pattern is a directory prefix.
+
+`scripts/get_maintainer.py` looks up who is responsible:
+
+```bash
+./scripts/get_maintainer.py --file kernel/mm/vma.c
+./scripts/get_maintainer.py --to --patch /tmp/patches/0001-*.patch
+./scripts/get_maintainer.py --cc --patch /tmp/patches/0001-*.patch
+```
+
+## Checking a patch
+
+`scripts/format_check.py` checks the added lines and the commit message:
+
+- **ERROR**: trailing whitespace, a new file without an SPDX header, an
+  empty commit subject, a missing `Signed-off-by:`.
+- **WARNING**: a line over 80 columns, tab indentation in C (the tree uses
+  4 spaces), a same-line brace on a function (Allman style), a new C file
+  without a documentation block, an undocumented public function, or
+  removed documentation without a replacement.
+
+```bash
+git format-patch -1 -o /tmp/patches
+./scripts/format_check.py /tmp/patches/0001-*.patch
+```
+
+## Sending a patch
+
+```bash
+git send-email \
+  --to-cmd="./scripts/get_maintainer.py --to --patch -" \
+  --cc-cmd="./scripts/get_maintainer.py --cc --patch -" \
+  /tmp/patches/0001-*.patch
+```
+
+`git send-email` passes each patch to the command on standard input, which is
+why the commands read `--patch -`. Configure `sendemail.smtpserver` first.
